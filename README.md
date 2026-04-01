@@ -54,7 +54,7 @@ LearnMate is an AI-based learning system that integrates content from multiple Y
 ### 1. Clone the Repository
 
 ```bash
-git clone https://github.com/your-username/learnmate.git
+git clone https://github.com/Karan3705/learnmate.git
 cd learnmate
 ```
 

@@ -382,6 +382,14 @@ with st.sidebar:
         index=["easy", "medium", "hard", "mix"].index(st.session_state.quiz_difficulty),
         format_func=str.capitalize,
     )
+    st.multiselect(
+        "Sources",
+        options=st.session_state.get("available_sources", []),
+        format_func=lambda source: st.session_state.get(
+            "source_titles", {}
+        ).get(source, source),
+        key="page_quiz_sources",
+    )
 
     if st.session_state.quiz_questions:
         st.markdown("<br>", unsafe_allow_html=True)
@@ -450,13 +458,21 @@ if st.session_state.quiz_questions is None:
             try:
                 quiz_gen, _, _ = load_quiz_modules()
 
-                # ── Exact same call as test_quiz.py ──
+                from vectorstore.retrieval_service import document_ids_for_sources
+
+                selected_sources = st.session_state.page_quiz_sources
+                selected_document_ids = document_ids_for_sources(
+                    embedded_docs, selected_sources
+                )
                 raw_quiz = quiz_gen.generate_quiz(
                     query=topic,
                     embedded_docs=embedded_docs,
                     num_questions=st.session_state.quiz_num_q,
                     difficulty=st.session_state.quiz_difficulty,
-                    sources=None,
+                    sources=selected_sources,
+                    selected_document_ids=selected_document_ids,
+                    user_id=st.session_state.get("retrieval_user_id"),
+                    retrieval_index=st.session_state.get("retrieval_index"),
                 )
 
                 parsed = parse_quiz_text(raw_quiz, st.session_state.quiz_num_q)

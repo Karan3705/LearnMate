@@ -10,13 +10,29 @@ import pymupdf
 
 from embeddings.embedding_model import EmbeddingModel
 from ingestion.pdf_loader import PDFLoader
+from quiz.quiz_generator import (
+    QuizGenerator,
+    _deduplicate_quiz_questions,
+    build_retrieval_queries,
+)
 from rag import qa_pipeline as qa_module
 from rag.citation_handler import format_citations
+from rag.query_rewriting import QueryRewritePlan
+from rag.query_rewriting import QueryRewritePlan
 from vectorstore.bm25 import BM25Index, tokenize
 from vectorstore.document_ids import with_document_ids
-from vectorstore.evaluation import EvaluationCase, compare_retrieval_methods
-from vectorstore.retrieval import retrieve_documents
+from vectorstore.evaluation import (
+    EvaluationCase,
+    compare_query_rewriting_methods,
+    compare_retrieval_methods,
+)
+from vectorstore.retrieval import retrieve_documents, retrieve_documents_many
 from vectorstore.retrieval_config import HybridRetrievalConfig
+from vectorstore.retrieval_service import (
+    SessionRetrievalIndex,
+    document_ids_for_sources,
+    retrieve_relevant_chunks,
+)
 from vectorstore.rrf import reciprocal_rank_fusion
 
 
@@ -136,6 +152,28 @@ class DenseAndFusionTests(unittest.TestCase):
 
         self.assertEqual(results, [documents[0]])
 
+    def test_multiple_dense_queries_use_one_embedding_batch(self):
+        documents = [
+            {"text": "first", "metadata": {"source": "pdf", "page": 1}},
+            {"text": "second", "metadata": {"source": "pdf", "page": 2}},
+        ]
+        index = faiss.IndexFlatIP(2)
+        vectors = np.array([[1.0, 0.0], [0.0, 1.0]], dtype="float32")
+        faiss.normalize_L2(vectors)
+        index.add(vectors)
+        fake_model = SimpleNamespace(
+            encode=Mock(return_value=[[1.0, 0.0], [0.0, 1.0]])
+        )
+
+        with patch("vectorstore.retrieval.extract_keywords", side_effect=lambda query: query):
+            with patch("vectorstore.retrieval._get_embedding_model", return_value=fake_model):
+                results = retrieve_documents_many(
+                    ["first query", "second query"], index, documents, k=2
+                )
+
+        self.assertEqual(results, [[documents[0]], [documents[1]]])
+        fake_model.encode.assert_called_once_with(["first query", "second query"])
+
     def test_rrf_scores_deduplicates_and_keeps_single_list_results(self):
         dense_first = make_document("shared chunk", "shared.pdf")
         dense_second = make_document("dense-only chunk", "dense.pdf")
@@ -157,6 +195,22 @@ class DenseAndFusionTests(unittest.TestCase):
         self.assertEqual(fused[1]["rrf_score"], 1 / 62)
         self.assertEqual(fused[2]["rrf_score"], 1 / 62)
         self.assertEqual(len({document["chunk_id"] for document in fused}), 3)
+
+    def test_rrf_weights_normalize_query_list_contributions(self):
+        first = make_document("first result", "first.pdf")
+        second = make_document("second result", "second.pdf")
+
+        fused = reciprocal_rank_fusion(
+            [[first], [second]],
+            top_k=2,
+            rrf_k=60,
+            weights=[0.5, 0.5],
+        )
+
+        self.assertEqual(fused[0]["rrf_score"], 0.5 / 61)
+        self.assertEqual(fused[1]["rrf_score"], 0.5 / 61)
+        with self.assertRaises(ValueError):
+            reciprocal_rank_fusion([[first]], weights=[0.5, 0.5])
 
     def test_fusion_preserves_pdf_and_youtube_citations(self):
         pdf = make_document("PDF text", "course.pdf", page=7)
@@ -208,12 +262,356 @@ class DenseAndFusionTests(unittest.TestCase):
             self.assertEqual(metrics["mrr"], 1.0)
             self.assertGreaterEqual(metrics["latency_ms"], 0.0)
 
+    def test_query_rewriting_evaluation_reports_seven_variants_and_quality_metrics(self):
+        documents = [
+            with_document_ids({
+                "text": "CUDA kernels accelerate GPU matrix multiplication.",
+                "embedding": [1.0, 0.0],
+                "metadata": {"source": "pdf", "filename": "cuda.pdf", "page": 1},
+            }),
+            with_document_ids({
+                "text": "JAX transforms arrays using gradient functions.",
+                "embedding": [0.0, 1.0],
+                "metadata": {"source": "pdf", "filename": "jax.pdf", "page": 2},
+            }),
+        ]
+        retrieval_index = SessionRetrievalIndex("evaluation-session")
+        retrieval_index.sync_documents(documents)
+        case = EvaluationCase(
+            query="unmatched query",
+            relevant_chunk_ids={doc["chunk_id"] for doc in documents},
+            expected_citation_chunk_ids={documents[0]["chunk_id"]},
+        )
+        rewrite_plan = QueryRewritePlan(
+            original_query=case.query,
+            contextual_query="CUDA kernel computation",
+            expansion_terms=["JAX gradient functions"],
+            subqueries=["CUDA kernels", "JAX array transforms"],
+        )
+
+        def fake_dense_retrieval(queries, index, embedded_docs, **kwargs):
+            self.assertIsNotNone(index)
+            self.assertTrue(embedded_docs)
+            self.assertGreater(kwargs["k"], 0)
+            results = []
+            for query in queries:
+                if "CUDA" in query:
+                    results.append([documents[0]])
+                elif "JAX" in query:
+                    results.append([documents[1]])
+                else:
+                    results.append([])
+            return results
+
+        def answer_evaluator(evaluation_case, retrieved_docs):
+            self.assertEqual(evaluation_case.query, case.query)
+            cited_ids = (
+                {retrieved_docs[0]["chunk_id"]} if retrieved_docs else set()
+            )
+            return True, cited_ids
+
+        with patch(
+            "vectorstore.retrieval_service.retrieve_documents_many",
+            side_effect=fake_dense_retrieval,
+        ):
+            report = compare_query_rewriting_methods(
+                [case],
+                [rewrite_plan],
+                retrieval_index,
+                "evaluation-session",
+                {doc["document_id"] for doc in documents},
+                answer_evaluator=answer_evaluator,
+            )
+
+        self.assertEqual(len(report), 7)
+        self.assertEqual(report["hybrid_full_rewriting"]["recall@5"], 1.0)
+        self.assertEqual(
+            report["hybrid_full_rewriting"]["answer_correctness"], 1.0
+        )
+        self.assertIn("citation_f1", report["hybrid_full_rewriting"])
+        self.assertGreaterEqual(
+            report["hybrid_full_rewriting"]["latency_ms"], 0.0
+        )
+
+
+class SharedRetrievalServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.documents = [
+            with_document_ids({
+                "text": "CUDA kernels accelerate GPU matrix multiplication.",
+                "embedding": [1.0, 0.0],
+                "metadata": {
+                    "source": "pdf",
+                    "filename": "cuda.pdf",
+                    "page": 8,
+                    "section_title": "GPU Kernels",
+                },
+            }),
+            with_document_ids({
+                "text": "JAX transforms arrays with composable functions.",
+                "embedding": [0.0, 1.0],
+                "metadata": {
+                    "source": "youtube",
+                    "video_id": "jax-lesson",
+                    "video_url": "https://youtube.com/watch?v=jax-lesson",
+                    "timestamp": "04:20",
+                    "section_title": "Array transforms",
+                },
+            }),
+        ]
+        self.retrieval_index = SessionRetrievalIndex("session-a")
+        self.retrieval_index.sync_documents(self.documents)
+
+    def test_selected_documents_are_authorized_and_metadata_is_preserved(self):
+        fake_model = SimpleNamespace(
+            encode=Mock(return_value=[[1.0, 0.0], [0.0, 1.0]])
+        )
+        selected_ids = {self.documents[0]["document_id"]}
+
+        with patch("vectorstore.retrieval.extract_keywords", side_effect=lambda query: query):
+            with patch("vectorstore.retrieval._get_embedding_model", return_value=fake_model):
+                results = retrieve_relevant_chunks(
+                    "CUDA kernels",
+                    selected_ids,
+                    "session-a",
+                    top_k=5,
+                    retrieval_index=self.retrieval_index,
+                    additional_queries=["JAX arrays"],
+                )
+
+        self.assertTrue(results)
+        self.assertEqual(
+            {document["document_id"] for document in results}, selected_ids
+        )
+        self.assertEqual(results[0]["metadata"]["page"], 8)
+        self.assertEqual(results[0]["metadata"]["section_title"], "GPU Kernels")
+        self.assertTrue(results[0]["chunk_id"].startswith("chunk_"))
+
+    def test_rejects_foreign_document_ids_and_wrong_session_owner(self):
+        foreign_document = with_document_ids(
+            make_document("Private unrelated content", "other-session.pdf")
+        )
+        with self.assertRaises(PermissionError):
+            retrieve_relevant_chunks(
+                "private",
+                {foreign_document["document_id"]},
+                "session-a",
+                top_k=5,
+                retrieval_index=self.retrieval_index,
+            )
+        with self.assertRaises(PermissionError):
+            retrieve_relevant_chunks(
+                "CUDA",
+                {self.documents[0]["document_id"]},
+                "session-b",
+                top_k=5,
+                retrieval_index=self.retrieval_index,
+            )
+
+    def test_empty_selection_does_not_fall_back_to_all_owned_documents(self):
+        results = retrieve_relevant_chunks(
+            "CUDA",
+            set(),
+            "session-a",
+            top_k=5,
+            retrieval_index=self.retrieval_index,
+        )
+
+        self.assertEqual(results, [])
+
+    def test_multiple_search_queries_cover_distinct_chunks(self):
+        def encode(texts):
+            return [
+                [0.0, 1.0] if "JAX" in text else [1.0, 0.0]
+                for text in texts
+            ]
+
+        fake_model = SimpleNamespace(encode=encode)
+        with patch("vectorstore.retrieval.extract_keywords", side_effect=lambda query: query):
+            with patch("vectorstore.retrieval._get_embedding_model", return_value=fake_model):
+                results = retrieve_relevant_chunks(
+                    "CUDA",
+                    document_ids_for_sources(self.documents),
+                    "session-a",
+                    top_k=5,
+                    retrieval_index=self.retrieval_index,
+                    additional_queries=["JAX arrays"],
+                )
+
+        self.assertEqual(
+            {document["document_id"] for document in results},
+            {document["document_id"] for document in self.documents},
+        )
+        youtube_result = next(
+            document for document in results
+            if document["metadata"]["source"] == "youtube"
+        )
+        self.assertEqual(youtube_result["metadata"]["timestamp"], "04:20")
+        self.assertEqual(
+            youtube_result["metadata"]["section_title"], "Array transforms"
+        )
+
+    def test_dense_and_bm25_receive_separate_query_sets(self):
+        def encode(texts):
+            return [
+                [0.0, 1.0] if "JAX" in text else [1.0, 0.0]
+                for text in texts
+            ]
+
+        fake_model = SimpleNamespace(encode=encode)
+        with patch("vectorstore.retrieval.extract_keywords", side_effect=lambda query: query):
+            with patch("vectorstore.retrieval._get_embedding_model", return_value=fake_model):
+                results = retrieve_relevant_chunks(
+                    "unmatched original",
+                    document_ids_for_sources(self.documents),
+                    "session-a",
+                    top_k=5,
+                    retrieval_index=self.retrieval_index,
+                    dense_queries=["JAX arrays"],
+                    bm25_queries=["CUDA kernels"],
+                )
+
+        self.assertEqual(
+            {document["document_id"] for document in results},
+            {document["document_id"] for document in self.documents},
+        )
+
+
+class QuizRetrievalTests(unittest.TestCase):
+    def test_broad_topics_expand_to_multiple_distinct_queries(self):
+        queries = build_retrieval_queries(
+            "Neural networks and backpropagation",
+            additional_queries=["backpropagation"],
+        )
+
+        self.assertEqual(
+            queries,
+            [
+                "Neural networks and backpropagation",
+                "Neural networks",
+                "backpropagation",
+            ],
+        )
+
+    def test_operating_system_topic_fallback_covers_core_subtopics(self):
+        queries = build_retrieval_queries("Operating Systems")
+
+        self.assertEqual(len(queries), 4)
+        self.assertIn("CPU scheduling", queries[1])
+        self.assertIn("memory management", queries[2])
+        self.assertIn("file systems", queries[3])
+        self.assertIn("deadlocks", queries[3])
+
+    def test_quiz_uses_retrieved_chunks_and_deduplicates_same_source(self):
+        documents = [
+            with_document_ids({
+                "text": "Neural networks use layers to transform input signals.",
+                "embedding": [1.0, 0.0],
+                "metadata": {"source": "pdf", "filename": "networks.pdf", "page": 2},
+            }),
+            with_document_ids({
+                "text": "Backpropagation computes gradients to update model weights.",
+                "embedding": [0.0, 1.0],
+                "metadata": {"source": "pdf", "filename": "networks.pdf", "page": 3},
+            }),
+        ]
+        retrieval_index = SessionRetrievalIndex("quiz-session")
+        retrieval_index.sync_documents(documents)
+        generator = QuizGenerator.__new__(QuizGenerator)
+        generator.model = "test-model"
+        generated_text = (
+            "Question 1:\nWhat do neural network layers transform?\n"
+            "A) Inputs\nB) Labels\nC) Files\nD) Pages\nAnswer: A\n"
+            f"Source chunk: {documents[0]['chunk_id']}\n\n"
+            "Question 2:\nWhat do layers in a neural network transform?\n"
+            "A) Inputs\nB) Labels\nC) Files\nD) Pages\nAnswer: A\n"
+            f"Source chunk: {documents[0]['chunk_id']}\n\n"
+            "Question 3:\nHow does backpropagation update model weights?\n"
+            "A) With gradients\nB) With pages\nC) With labels\nD) With files\n"
+            "Answer: A\n"
+            f"Source chunk: {documents[1]['chunk_id']}"
+        )
+        generator.client = SimpleNamespace(
+            models=SimpleNamespace(
+                generate_content=Mock(side_effect=[
+                    SimpleNamespace(text=(
+                        '{"subqueries": ["Neural networks", "backpropagation"], '
+                        '"expansion_terms": ["weight optimization"]}'
+                    )),
+                    SimpleNamespace(text=generated_text),
+                ])
+            )
+        )
+        owner_document_ids = {document["document_id"] for document in documents}
+
+        with patch(
+            "quiz.quiz_generator.retrieve_relevant_chunks",
+            return_value=documents,
+        ) as retrieve:
+            quiz_text = generator.generate_quiz(
+                query="Neural networks and backpropagation",
+                embedded_docs=documents,
+                num_questions=3,
+                selected_document_ids=owner_document_ids,
+                user_id="quiz-session",
+                retrieval_index=retrieval_index,
+            )
+
+        self.assertEqual(quiz_text.count("Question "), 2)
+        self.assertNotIn("Source chunk:", quiz_text)
+        self.assertIn("Question 2:", quiz_text)
+        self.assertNotIn("A) Inputs", quiz_text.split("Question 2:")[1])
+        self.assertEqual(
+            retrieve.call_args.kwargs["dense_queries"],
+            [
+                "Neural networks and backpropagation",
+                "Neural networks",
+                "backpropagation",
+            ],
+        )
+        self.assertEqual(
+            retrieve.call_args.kwargs["bm25_queries"],
+            [
+                "Neural networks and backpropagation",
+                "weight optimization",
+                "Neural networks",
+                "backpropagation",
+            ],
+        )
+        self.assertEqual(retrieve.call_args.args[1], owner_document_ids)
+        self.assertEqual(retrieve.call_args.args[2], "quiz-session")
+        generated_quiz_prompt = generator.client.models.generate_content.call_args_list[
+            -1
+        ].kwargs["contents"]
+        self.assertIn(documents[0]["text"], generated_quiz_prompt)
+        self.assertIn(documents[1]["text"], generated_quiz_prompt)
+
+    def test_question_deduplication_drops_near_duplicates_from_different_chunks(self):
+        text = (
+            "Question 1:\nWhat is a neural network layer used to transform input signals?\n"
+            "A) Inputs\nB) Labels\nC) Files\nD) Pages\nAnswer: A\n"
+            "Source chunk: chunk_a\n\n"
+            "Question 2:\nWhat are neural-network layers used for transforming input signals?\n"
+            "A) Inputs\nB) Labels\nC) Files\nD) Pages\nAnswer: A\n"
+            "Source chunk: chunk_b"
+        )
+
+        deduplicated = _deduplicate_quiz_questions(text, max_questions=5)
+
+        self.assertEqual(deduplicated.count("Question "), 1)
+
 
 class QAPipelineTests(unittest.TestCase):
     def test_hybrid_pipeline_returns_answer_and_source_metadata_without_api(self):
-        pdf = make_document("BM25 finds reciprocal rank fusion.", "topic.pdf", page=4)
+        pdf = make_document(
+            "BM25 finds reciprocal rank fusion.",
+            "topic.pdf",
+            page=4,
+        )
+        pdf["embedding"] = [1.0, 0.0]
         youtube = {
             "text": "A video explaining rank fusion.",
+            "embedding": [0.0, 1.0],
             "metadata": {
                 "source": "youtube",
                 "video_id": "lesson-1",
@@ -223,8 +621,8 @@ class QAPipelineTests(unittest.TestCase):
             },
         }
         documents = [pdf, youtube]
-        bm25_index = BM25Index(index_path=None)
-        bm25_index.sync_documents(documents)
+        retrieval_index = SessionRetrievalIndex("qa-session")
+        retrieval_index.sync_documents(documents)
         fake_client = SimpleNamespace(
             models=SimpleNamespace(
                 generate_content=Mock(
@@ -234,26 +632,29 @@ class QAPipelineTests(unittest.TestCase):
         )
 
         with patch.object(qa_module, "client", fake_client):
-            with patch.object(qa_module, "index_exists", return_value=False):
-                with patch.object(qa_module, "rebuild_index", return_value=object()):
-                    with patch.object(
-                        qa_module, "retrieve_documents", return_value=[youtube]
+            with patch("vectorstore.retrieval.extract_keywords", side_effect=lambda query: query):
+                with patch(
+                    "vectorstore.retrieval._get_embedding_model",
+                    return_value=SimpleNamespace(
+                        encode=Mock(return_value=[[1.0, 0.0]])
+                    ),
+                ):
+                    with patch.dict(
+                        os.environ,
+                        {
+                            "DENSE_TOP_K": "10",
+                            "BM25_TOP_K": "10",
+                            "FINAL_TOP_K": "5",
+                            "RRF_K": "60",
+                        },
                     ):
-                        with patch.object(
-                            qa_module, "get_bm25_index", return_value=bm25_index
-                        ):
-                            with patch.dict(
-                                os.environ,
-                                {
-                                    "DENSE_TOP_K": "10",
-                                    "BM25_TOP_K": "10",
-                                    "FINAL_TOP_K": "5",
-                                    "RRF_K": "60",
-                                },
-                            ):
-                                answer, sources = qa_module.qa_pipeline(
-                                    "reciprocal rank fusion", documents
-                                )
+                        answer, sources = qa_module.qa_pipeline(
+                            "reciprocal rank fusion",
+                            documents,
+                            selected_document_ids=document_ids_for_sources(documents),
+                            user_id="qa-session",
+                            retrieval_index=retrieval_index,
+                        )
 
         citation_types = {citation["type"] for citation in format_citations(sources)}
         self.assertEqual(answer, "RRF combines ranked lists.")
@@ -264,6 +665,78 @@ class QAPipelineTests(unittest.TestCase):
             ]["page"],
             4,
         )
+
+    def test_original_question_and_history_reach_answer_generation(self):
+        document = with_document_ids(
+            make_document("Backpropagation applies the chain rule.", "math.pdf", page=6)
+        )
+        document["embedding"] = [1.0, 0.0]
+        retrieval_index = SessionRetrievalIndex("qa-context-session")
+        retrieval_index.sync_documents([document])
+        original_query = "Why do we use the chain rule here?"
+        history = [
+            {
+                "question": "Explain backpropagation.",
+                "answer": "It computes gradients using the chain rule.",
+            }
+        ]
+        rewrite_plan = QueryRewritePlan(
+            original_query=original_query,
+            contextual_query=(
+                "Why is the chain rule used in backpropagation to calculate gradients?"
+            ),
+            expansion_terms=["gradient calculation"],
+            subqueries=["How backpropagation calculates gradients"],
+            conversation_context="User: Explain backpropagation.\n"
+            "Assistant: It computes gradients using the chain rule.",
+        )
+        fake_client = SimpleNamespace(
+            models=SimpleNamespace(
+                generate_content=Mock(
+                    return_value=SimpleNamespace(text="It calculates gradients.")
+                )
+            )
+        )
+        with patch.object(qa_module, "client", fake_client):
+            with patch.object(qa_module, "QueryRewriter") as rewriter_class:
+                rewriter_class.return_value.rewrite.return_value = rewrite_plan
+                with patch.object(
+                    qa_module,
+                    "retrieve_relevant_chunks",
+                    return_value=[document],
+                ) as retrieve:
+                    answer, sources = qa_module.qa_pipeline(
+                        original_query,
+                        [document],
+                        selected_document_ids={document["document_id"]},
+                        user_id="qa-context-session",
+                        retrieval_index=retrieval_index,
+                        conversation_history=history,
+                    )
+
+        self.assertEqual(answer, "It calculates gradients.")
+        self.assertEqual(sources, [document])
+        self.assertEqual(retrieve.call_args.args[0], original_query)
+        self.assertEqual(
+            retrieve.call_args.kwargs["dense_queries"],
+            rewrite_plan.dense_queries,
+        )
+        self.assertEqual(
+            retrieve.call_args.kwargs["bm25_queries"],
+            rewrite_plan.bm25_queries,
+        )
+        self.assertEqual(
+            rewriter_class.return_value.rewrite.call_args.kwargs[
+                "conversation_history"
+            ],
+            history,
+        )
+        answer_prompt = fake_client.models.generate_content.call_args.kwargs[
+            "contents"
+        ]
+        self.assertIn(original_query, answer_prompt)
+        self.assertIn("Explain backpropagation.", answer_prompt)
+        self.assertIn("follow-up refinements", answer_prompt)
 
 
 if __name__ == "__main__":

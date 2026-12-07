@@ -1,6 +1,7 @@
 import sys
 import os
-from typing import Any, Dict, List, Tuple
+import secrets
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -8,17 +9,12 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from dotenv import load_dotenv
 load_dotenv()
 
-# vector store
-from vectorstore.vectordb import (
-    load_index,
-    index_exists,
-    documents_changed,
-    rebuild_index
+from vectorstore.retrieval_service import (
+    SessionRetrievalIndex,
+    retrieve_relevant_chunks,
 )
-from vectorstore.retrieval import retrieve_documents
-from vectorstore.bm25 import get_bm25_index
-from vectorstore.rrf import reciprocal_rank_fusion
 from vectorstore.retrieval_config import HybridRetrievalConfig
+from rag.query_rewriting import QueryRewriter
 
 # ✅ NEW Gemini SDK
 from google import genai
@@ -39,35 +35,40 @@ MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 # -------------------------
 
 def qa_pipeline(
-    query: str, embedded_docs: List[Dict[str, Any]]
+    query: str,
+    embedded_docs: List[Dict[str, Any]],
+    selected_document_ids: Optional[Iterable[str]] = None,
+    user_id: Optional[str] = None,
+    retrieval_index: Optional[SessionRetrievalIndex] = None,
+    conversation_history: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Tuple[str, List[Dict[str, Any]]]:
-
-    # -------------------------
-    # Step 1: Load / Build Index
-    # -------------------------
-
-    if index_exists() and not documents_changed(embedded_docs):
-        index, _ = load_index()
-    else:
-        index = rebuild_index(embedded_docs)
-
-    # -------------------------
-    # Step 2: Retrieval
-    # -------------------------
-
     config = HybridRetrievalConfig.from_env()
-    bm25_index = get_bm25_index()
-    bm25_index.sync_documents(embedded_docs)
-    dense_docs = retrieve_documents(
-        query, index, embedded_docs, k=config.dense_top_k
-    )
-    bm25_docs = bm25_index.retrieve(query, k=config.bm25_top_k)
-    retrieved_docs = reciprocal_rank_fusion(
-        [dense_docs, bm25_docs],
-        top_k=config.final_top_k,
-        rrf_k=config.rrf_k,
-    )
+    if retrieval_index is None:
+        user_id = secrets.token_urlsafe(32)
+        retrieval_index = SessionRetrievalIndex(user_id)
+        retrieval_index.sync_documents(embedded_docs)
+    elif user_id is None:
+        raise ValueError("user_id is required with a session retrieval index")
+    else:
+        retrieval_index.authorize(user_id)
+        retrieval_index.sync_documents(embedded_docs)
 
+    rewrite_plan = QueryRewriter(
+        client=client,
+        model_name=MODEL_NAME,
+    ).rewrite(
+        query,
+        conversation_history=conversation_history,
+    )
+    retrieved_docs = retrieve_relevant_chunks(
+        query,
+        selected_document_ids,
+        user_id,
+        config.final_top_k,
+        retrieval_index=retrieval_index,
+        dense_queries=rewrite_plan.dense_queries,
+        bm25_queries=rewrite_plan.bm25_queries,
+    )
 
     # bail early if nothing passed the similarity threshold
     if not retrieved_docs:
@@ -98,7 +99,8 @@ def qa_pipeline(
 
     prompt = prompt_template.format(
         context=context,
-        query=query
+        query=query,
+        conversation_context=rewrite_plan.conversation_context,
     )
 
     # -------------------------

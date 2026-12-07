@@ -4,7 +4,7 @@ import os
 import re
 import tempfile
 from functools import lru_cache
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Set
 
 from rank_bm25 import BM25Okapi
 
@@ -128,7 +128,10 @@ class BM25Index:
         return removed_count
 
     def retrieve(
-        self, query: str, k: int = DEFAULT_BM25_TOP_K
+        self,
+        query: str,
+        k: int = DEFAULT_BM25_TOP_K,
+        document_ids: Optional[Set[str]] = None,
     ) -> List[Dict[str, Any]]:
         """Return the highest-ranked matching chunks with their BM25 scores."""
         query_tokens = tokenize(query)
@@ -141,6 +144,11 @@ class BM25Index:
             position
             for position, tokens in enumerate(self._searchable_tokens)
             if query_terms.intersection(tokens)
+            and (
+                document_ids is None
+                or self._searchable_documents[position].get("document_id")
+                in document_ids
+            )
         ]
         candidates.sort(key=lambda position: float(scores[position]), reverse=True)
 

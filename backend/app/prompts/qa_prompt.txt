@@ -5,6 +5,10 @@ RULES:
 - If the answer is NOT found in the context, respond with exactly: "I don't have enough information in the provided sources to answer this question."
 - Do NOT use your own training knowledge or general knowledge
 - Do NOT make up or infer information beyond what is in the context
+- Use recent conversation history to understand references and follow-up refinements (such as requests for more detail) in the question, but not as factual evidence.
+
+Relevant conversation history:
+{conversation_context}
 
 Context:
 {context}

@@ -188,7 +188,7 @@ def _render_config_phase() -> None:
                 if st.checkbox(display_name, value=True, key=f"source_check_{idx}"):
                     selected.append(source)
         
-        st.session_state.selected_sources = selected if selected else available_sources
+        st.session_state.selected_sources = selected
     else:
         _notice("No sources loaded yet. Go back to main app and add PDFs or YouTube videos in Ingest tab.")
         st.session_state.selected_sources = []
@@ -205,10 +205,12 @@ def _render_config_phase() -> None:
     # ── Error state ──────────────────────────────────────────────────────────
     if gen_btn:
         topic_val     = topic.strip()
-        sources_val   = st.session_state.selected_sources or None
+        sources_val   = st.session_state.selected_sources
 
         if not topic_val:
             st.error("Please enter a topic before generating.")
+        elif not sources_val:
+            st.error("Select at least one source before generating.")
             return
 
         st.session_state.quiz_topic    = topic_val
@@ -236,6 +238,8 @@ def _render_config_phase() -> None:
                     num_questions= int(num_q),
                     difficulty   = st.session_state.quiz_difficulty,
                     sources      = sources_val,
+                    user_id      = st.session_state.get("retrieval_user_id"),
+                    retrieval_index = st.session_state.get("retrieval_index"),
                 )
 
                 progress_bar.progress(75, text="✂️  Parsing questions…")

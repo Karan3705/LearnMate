@@ -96,6 +96,17 @@ BM25_TOP_K=10
 FINAL_TOP_K=5
 RRF_K=60
 
+# Query rewriting
+ENABLE_QUERY_REWRITING=true
+ENABLE_CONTEXTUAL_REWRITING=true
+ENABLE_KEYWORD_EXPANSION=true
+ENABLE_QUERY_DECOMPOSITION=true
+MAX_SUBQUERIES=3
+MAX_EXPANSION_TERMS=10
+MAX_CONVERSATION_MESSAGES=6
+QUERY_REWRITE_TIMEOUT_MS=8000
+QUERY_REWRITE_MAX_INPUT_CHARS=6000
+
 # App settings
 ENV=development
 DEBUG=True
@@ -106,6 +117,20 @@ Their ranked results are combined with Reciprocal Rank Fusion; the BM25 corpus i
 persisted locally under `backend/app/vectorstore/indexes/` and synchronized during
 ingestion. Existing `TOP_K` remains a compatibility fallback for dense and final
 retrieval depth when the corresponding new setting is not provided.
+
+Q&A and Quiz share a session-scoped retrieval service. Q&A searches all sources
+loaded in the current session, while Quiz can filter to selected sources. The
+service validates selected document IDs against the current Streamlit session;
+this provides session isolation, not account-based authentication.
+
+Query rewriting is conditional: simple self-contained questions stay unchanged;
+follow-ups with history can receive one contextual rewrite, while technical or
+compound queries can request bounded keyword expansions and subqueries in that
+same optional Gemini call. Dense retrieval uses the original, contextual, and
+decomposed queries; BM25 uses the original, separate expansion terms, and
+decomposed queries. RRF normalizes each retriever's vote across its query lists.
+Dense query embeddings are batched. Rewriting failures fall back to the original
+query, and conversation history is not cached or logged.
 
 ### Comparing retrieval methods
 
@@ -135,6 +160,15 @@ report = compare_retrieval_methods(
 )
 print(report)
 ```
+
+`compare_query_rewriting_methods` reports FAISS-only, BM25-only, hybrid baseline,
+contextual, keyword-expansion, decomposition, and full-rewrite variants using
+Recall@5, Recall@10, MRR, and retrieval latency. Supply prebuilt
+`QueryRewritePlan` values (or use `build_query_rewrite_plans`) and the current
+session retrieval index. An `answer_evaluator` callback can additionally report
+answer correctness and citation precision/recall/F1 when cases include expected
+citation chunk IDs. No labeled answer benchmark is bundled, so these metrics
+should be interpreted only with an annotated evaluation set.
 
 
 ---
@@ -173,7 +207,7 @@ Score: 80%
 
 ## 🚧 Future Improvements
 
-* Improved retrieval (hybrid search)
+* Flashcards and summaries using shared retrieval
 * UI enhancements
 * Personalized quiz generation
 * Support for additional file formats

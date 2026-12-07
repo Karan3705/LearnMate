@@ -2,6 +2,7 @@ import streamlit as st
 import sys
 import os
 import time
+import secrets
 
 # app.py lives inside backend/ — add backend/ to path so all submodules resolve
 _HERE = os.path.dirname(os.path.abspath(__file__))   # .../backend
@@ -44,10 +45,12 @@ st.set_page_config(
 for key, default in {
     "pipeline_ready":    False,
     "embedded_docs":     None,
+    "retrieval_index":   None,
     "doc_summary":       {},
     "available_sources": [],           # List of loaded source names (PDFs + YouTube URLs)
     "source_titles":     {},           # Map of source URL/filename to display title
     "selected_sources":  [],           # List of sources selected for quiz filtering
+    "page_quiz_sources": [],
     "chat_history":      [],
     "processing":        False,
     "yt_inputs":         [""],
@@ -67,6 +70,9 @@ for key, default in {
 }.items():
     if key not in st.session_state:
         st.session_state[key] = default
+
+if "retrieval_user_id" not in st.session_state:
+    st.session_state.retrieval_user_id = secrets.token_urlsafe(32)
 
 # Enforce dark on launch until the user explicitly toggles theme.
 if not st.session_state.theme_user_set:
@@ -844,7 +850,7 @@ with st.sidebar:
 
         st.markdown("<br>", unsafe_allow_html=True)
         if st.button("↺  Reset pipeline"):
-            for k in ("pipeline_ready", "embedded_docs", "doc_summary", "chat_history", "processing", "available_sources", "source_titles", "selected_sources"):
+            for k in ("pipeline_ready", "embedded_docs", "retrieval_index", "doc_summary", "chat_history", "processing", "available_sources", "source_titles", "selected_sources", "page_quiz_sources"):
                 st.session_state[k] = False if isinstance(st.session_state[k], bool) else (
                     [] if isinstance(st.session_state[k], list) else
                     ({} if isinstance(st.session_state[k], dict) else None)
@@ -1055,7 +1061,16 @@ with tab_ingest:
                     embedding_model = EmbeddingModel()
                     embedded_docs   = embedding_model.embed_documents(chunks)
                     from vectorstore.bm25 import get_bm25_index
+                    from vectorstore.retrieval_service import SessionRetrievalIndex
+                    from vectorstore.vectordb import rebuild_index
                     get_bm25_index().sync_documents(embedded_docs)
+                    faiss_index = rebuild_index(embedded_docs)
+                    retrieval_index = SessionRetrievalIndex(
+                        st.session_state.retrieval_user_id
+                    )
+                    retrieval_index.sync_documents(
+                        embedded_docs, faiss_index=faiss_index
+                    )
                     progress_bar.progress(95, text="🧠  Embeddings ready!")
                     st.markdown(
                         f'<div class="status-line status-line-ok">✅ Embedded {len(embedded_docs)} documents</div>',
@@ -1070,12 +1085,14 @@ with tab_ingest:
                     )
 
                 st.session_state.embedded_docs  = embedded_docs
+                st.session_state.retrieval_index = retrieval_index
                 st.session_state.pipeline_ready = True
                 # Deduplicate sources (set removes duplicates, then convert to sorted list for consistency)
                 unique_sources = sorted(list(set(raw_summary.get("sources", []))))
                 st.session_state.available_sources = unique_sources
                 st.session_state.source_titles = raw_summary.get("source_titles", {})
                 st.session_state.selected_sources = unique_sources  # Default: all sources selected
+                st.session_state.page_quiz_sources = unique_sources
                 st.session_state.doc_summary    = {
                     "pdf_count":      len(pdf_paths),
                     "youtube_count":  len(yt_urls),
@@ -1171,10 +1188,19 @@ with tab_qa:
             with st.spinner("🔍  Searching knowledge base & generating answer…"):
                 try:
                     qa_pipeline, format_citations = load_qa_modules()
+                    from vectorstore.retrieval_service import document_ids_for_sources
+
+                    selected_document_ids = document_ids_for_sources(
+                        st.session_state.embedded_docs
+                    )
 
                     answer, sources = qa_pipeline(
                         question.strip(),
                         st.session_state.embedded_docs,
+                        selected_document_ids=selected_document_ids,
+                        user_id=st.session_state.retrieval_user_id,
+                        retrieval_index=st.session_state.retrieval_index,
+                        conversation_history=st.session_state.chat_history,
                     )
                     citations = format_citations(sources)
 
@@ -1340,7 +1366,7 @@ with tab_quiz:
                         if st.checkbox(display_name, value=True, key=f"source_check_{idx}"):
                             selected.append(source)
                 
-                st.session_state.selected_sources = selected if selected else available_sources
+                st.session_state.selected_sources = selected
             else:
                 _notice("No sources loaded yet. Go to Ingest tab to add PDFs or YouTube videos.")
                 st.session_state.selected_sources = []
@@ -1355,10 +1381,12 @@ with tab_quiz:
 
             if gen_btn:
                 topic_val   = quiz_topic.strip()
-                sources_val = st.session_state.selected_sources or None
+                sources_val = st.session_state.selected_sources
 
                 if not topic_val:
                     st.error("Please enter a topic before generating.")
+                elif not sources_val:
+                    st.error("Select at least one source before generating.")
                 else:
                     st.session_state.quiz_topic = topic_val
                     st.session_state.quiz_num_q = int(quiz_num_q)
@@ -1368,6 +1396,7 @@ with tab_quiz:
                     try:
                         from quiz.quiz_generator import QuizGenerator
                         from quiz.scoring import QuizScorer
+                        from vectorstore.retrieval_service import document_ids_for_sources
 
                         progress_bar = st.progress(0, text="Starting quiz generation…")
 
@@ -1377,6 +1406,9 @@ with tab_quiz:
                             progress_bar.progress(15, text="🔍  Retrieving context…")
 
                             generator = QuizGenerator()
+                            selected_document_ids = document_ids_for_sources(
+                                st.session_state.embedded_docs, sources_val
+                            )
                             progress_bar.progress(35, text="🧠  Calling language model…")
                             _status_line("🧠  Generating questions with the language model…")
 
@@ -1386,6 +1418,9 @@ with tab_quiz:
                                 num_questions = int(quiz_num_q),
                                 difficulty    = st.session_state.quiz_difficulty,
                                 sources       = sources_val,
+                                selected_document_ids = selected_document_ids,
+                                user_id       = st.session_state.retrieval_user_id,
+                                retrieval_index = st.session_state.retrieval_index,
                             )
 
                             progress_bar.progress(75, text="✂️  Parsing questions…")

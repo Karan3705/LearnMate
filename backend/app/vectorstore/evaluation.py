@@ -1,11 +1,16 @@
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Set
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Set, Tuple
 
+from rag.query_rewriting import QueryRewritePlan, QueryRewriter
 from vectorstore.bm25 import BM25Index
 from vectorstore.document_ids import get_chunk_id
 from vectorstore.retrieval import retrieve_documents
 from vectorstore.retrieval_config import HybridRetrievalConfig
+from vectorstore.retrieval_service import (
+    SessionRetrievalIndex,
+    retrieve_relevant_chunks,
+)
 from vectorstore.rrf import reciprocal_rank_fusion
 
 _EVALUATION_TOP_K = 10
@@ -17,6 +22,28 @@ class EvaluationCase:
 
     query: str
     relevant_chunk_ids: Set[str]
+    conversation_history: Optional[Sequence[Dict[str, Any]]] = None
+    expected_citation_chunk_ids: Optional[Set[str]] = None
+
+
+AnswerEvaluator = Callable[
+    [EvaluationCase, Sequence[Dict[str, Any]]],
+    Tuple[bool, Set[str]],
+]
+
+
+def build_query_rewrite_plans(
+    cases: Sequence[EvaluationCase],
+    rewriter: QueryRewriter,
+) -> List[QueryRewritePlan]:
+    """Build one bounded rewrite plan per evaluation query."""
+    return [
+        rewriter.rewrite(
+            case.query,
+            conversation_history=case.conversation_history,
+        )
+        for case in cases
+    ]
 
 
 def _metrics(
@@ -118,4 +145,135 @@ def compare_retrieval_methods(
     for name, results in ranked_results.items():
         report[name] = _metrics(results, cases)
         report[name]["latency_ms"] = sum(latency_ms[name]) / len(cases)
+    return report
+
+
+def compare_query_rewriting_methods(
+    cases: Sequence[EvaluationCase],
+    rewrite_plans: Sequence[QueryRewritePlan],
+    retrieval_index: SessionRetrievalIndex,
+    user_id: str,
+    selected_document_ids: Set[str],
+    top_k: int = _EVALUATION_TOP_K,
+    answer_evaluator: Optional[AnswerEvaluator] = None,
+) -> Dict[str, Dict[str, float]]:
+    """Compare baseline and rewritten retrieval through the shared service.
+
+    The optional evaluator can generate/judge answers and return the cited chunk
+    IDs. Without a labeled answer evaluator, only retrieval metrics are reported.
+    """
+    if not cases:
+        raise ValueError("At least one evaluation case is required")
+    if len(cases) != len(rewrite_plans):
+        raise ValueError("Each evaluation case must have one rewrite plan")
+    if top_k <= 0:
+        raise ValueError("top_k must be positive")
+    if any(not case.relevant_chunk_ids for case in cases):
+        raise ValueError("Each evaluation case must include relevant chunk IDs")
+
+    baseline_plans = [QueryRewritePlan(original_query=case.query) for case in cases]
+    contextual_plans = [
+        QueryRewritePlan(
+            original_query=case.query,
+            contextual_query=plan.contextual_query,
+        )
+        for case, plan in zip(cases, rewrite_plans)
+    ]
+    keyword_plans = [
+        QueryRewritePlan(
+            original_query=case.query,
+            expansion_terms=list(plan.expansion_terms),
+        )
+        for case, plan in zip(cases, rewrite_plans)
+    ]
+    decomposition_plans = [
+        QueryRewritePlan(
+            original_query=case.query,
+            subqueries=list(plan.subqueries),
+        )
+        for case, plan in zip(cases, rewrite_plans)
+    ]
+    variants: Dict[
+        str,
+        Tuple[
+            List[QueryRewritePlan],
+            Literal["dense", "bm25", "hybrid"],
+        ],
+    ] = {
+        "faiss_only": (baseline_plans, "dense"),
+        "bm25_only": (baseline_plans, "bm25"),
+        "hybrid_rrf": (baseline_plans, "hybrid"),
+        "hybrid_contextual": (contextual_plans, "hybrid"),
+        "hybrid_keyword_expansion": (keyword_plans, "hybrid"),
+        "hybrid_decomposition": (decomposition_plans, "hybrid"),
+        "hybrid_full_rewriting": (list(rewrite_plans), "hybrid"),
+    }
+
+    first_case = cases[0]
+    retrieve_relevant_chunks(
+        first_case.query,
+        selected_document_ids,
+        user_id,
+        top_k,
+        retrieval_index=retrieval_index,
+        retriever_mode="dense",
+    )
+
+    report: Dict[str, Dict[str, float]] = {}
+    for variant, (plans, retriever_mode) in variants.items():
+        ranked_results: List[List[Dict[str, Any]]] = []
+        latencies: List[float] = []
+        answer_correctness: List[float] = []
+        citation_precisions: List[float] = []
+        citation_recalls: List[float] = []
+
+        for case, plan in zip(cases, plans):
+            started_at = time.perf_counter()
+            results = retrieve_relevant_chunks(
+                case.query,
+                selected_document_ids,
+                user_id,
+                top_k,
+                retrieval_index=retrieval_index,
+                dense_queries=plan.dense_queries,
+                bm25_queries=plan.bm25_queries,
+                retriever_mode=retriever_mode,
+            )
+            latencies.append((time.perf_counter() - started_at) * 1000)
+            ranked_results.append(results)
+
+            if answer_evaluator is not None:
+                is_correct, cited_chunk_ids = answer_evaluator(case, results)
+                answer_correctness.append(float(is_correct))
+                expected_citations = case.expected_citation_chunk_ids
+                if expected_citations is not None:
+                    cited = set(cited_chunk_ids)
+                    correct_citations = cited.intersection(expected_citations)
+                    citation_precisions.append(
+                        len(correct_citations) / len(cited) if cited else 0.0
+                    )
+                    citation_recalls.append(
+                        len(correct_citations) / len(expected_citations)
+                        if expected_citations
+                        else 0.0
+                    )
+
+        metrics = _metrics(ranked_results, cases)
+        metrics["latency_ms"] = sum(latencies) / len(latencies)
+        if answer_correctness:
+            metrics["answer_correctness"] = (
+                sum(answer_correctness) / len(answer_correctness)
+            )
+        if citation_precisions:
+            precision = sum(citation_precisions) / len(citation_precisions)
+            recall = sum(citation_recalls) / len(citation_recalls)
+            metrics["citation_precision"] = precision
+            metrics["citation_recall"] = recall
+            metrics["citation_f1"] = (
+                2 * precision * recall / (precision + recall)
+                if precision + recall
+                else 0.0
+            )
+        report[variant] = metrics
+
     return report

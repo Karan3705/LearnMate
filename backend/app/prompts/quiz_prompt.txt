@@ -4,6 +4,11 @@ STRICT INSTRUCTIONS:
 - Generate EXACTLY {num_questions} questions
 - Each question MUST have 4 options (A, B, C, D)
 - MUST include correct answer
+- Use only the supplied context
+- Generate at most one question from each chunk
+- Choose different chunk IDs for different questions
+- Add a final `Source chunk: <chunk_id>` line to each question
+- Avoid repeated or near-duplicate questions
 - DO NOT explain anything
 - DO NOT add extra text
 - DO NOT talk about AI, safety, or yourself
@@ -20,6 +25,7 @@ B) <option>
 C) <option>
 D) <option>
 Answer: <A/B/C/D>
+Source chunk: <chunk_id>
 
 Question 2:
 ...

@@ -1401,6 +1401,7 @@ with tab_qa:
                         selected_docs,
                         index=faiss_index,
                         bm25_index=bm25_index,
+                        conversation_history=st.session_state.chat_history,
                     )
 
                     links = []
@@ -1624,7 +1625,7 @@ with tab_quiz:
                         from quiz.quiz_generator import QuizGenerator
                         from quiz.scoring import QuizScorer
 
-                        selected_docs, faiss_index, _ = get_session_indexes(
+                        selected_docs, faiss_index, bm25_index = get_session_indexes(
                             visitor_context.documents,
                             visitor_context.identity.scope,
                             selected_quiz_ids,
@@ -1639,9 +1640,6 @@ with tab_quiz:
                             progress_bar.progress(15, text="🔍  Retrieving context…")
 
                             generator = QuizGenerator()
-                            selected_document_ids = document_ids_for_sources(
-                                st.session_state.embedded_docs, sources_val
-                            )
                             progress_bar.progress(35, text="🧠  Calling language model…")
                             _status_line("🧠  Generating questions with the language model…")
 
@@ -1652,6 +1650,7 @@ with tab_quiz:
                                 difficulty    = st.session_state.quiz_difficulty,
                                 sources       = selected_quiz_ids,
                                 index         = faiss_index,
+                                bm25_index    = bm25_index,
                             )
 
                             progress_bar.progress(75, text="✂️  Parsing questions…")

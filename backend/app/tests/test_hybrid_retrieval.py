@@ -586,6 +586,53 @@ class QuizRetrievalTests(unittest.TestCase):
         self.assertIn(documents[0]["text"], generated_quiz_prompt)
         self.assertIn(documents[1]["text"], generated_quiz_prompt)
 
+    def test_existing_quiz_callers_use_bm25_with_selected_document_filter(self):
+        selected = with_document_ids({
+            "text": "CUDA kernels accelerate GPU matrix multiplication.",
+            "embedding": [1.0, 0.0],
+            "metadata": {"source": "pdf", "filename": "gpu.pdf", "page": 1},
+        })
+        unselected = with_document_ids({
+            "text": "CUDA kernels execute in a shared visitor's unrelated file.",
+            "embedding": [0.0, 1.0],
+            "metadata": {"source": "pdf", "filename": "other.pdf", "page": 1},
+        })
+        documents = [selected, unselected]
+        bm25_index = BM25Index(index_path=None)
+        bm25_index.sync_documents(documents)
+        generator = QuizGenerator.__new__(QuizGenerator)
+        generator.model = "test-model"
+        generator.client = SimpleNamespace(
+            models=SimpleNamespace(
+                generate_content=Mock(side_effect=[
+                    SimpleNamespace(text='{"expansion_terms": ["GPU"]}'),
+                    SimpleNamespace(text="Question 1:\nWhat do CUDA kernels accelerate?\nA) Matrix multiplication\nB) Files\nC) Pages\nD) Labels\nAnswer: A"),
+                ])
+            )
+        )
+
+        with patch(
+            "quiz.quiz_generator.create_faiss_index",
+            return_value=object(),
+        ):
+            with patch(
+                "quiz.quiz_generator.retrieve_documents",
+                return_value=[],
+            ):
+                generator.generate_quiz(
+                    query="CUDA kernels",
+                    embedded_docs=documents,
+                    num_questions=1,
+                    selected_document_ids={selected["document_id"]},
+                    bm25_index=bm25_index,
+                )
+
+        quiz_prompt = generator.client.models.generate_content.call_args_list[
+            -1
+        ].kwargs["contents"]
+        self.assertIn(selected["text"], quiz_prompt)
+        self.assertNotIn(unselected["text"], quiz_prompt)
+
     def test_question_deduplication_drops_near_duplicates_from_different_chunks(self):
         text = (
             "Question 1:\nWhat is a neural network layer used to transform input signals?\n"
@@ -623,6 +670,7 @@ class QAPipelineTests(unittest.TestCase):
         documents = [pdf, youtube]
         retrieval_index = SessionRetrievalIndex("qa-session")
         retrieval_index.sync_documents(documents)
+        bm25_index = BM25Index(index_path=None)
         fake_client = SimpleNamespace(
             models=SimpleNamespace(
                 generate_content=Mock(

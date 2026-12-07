@@ -553,7 +553,7 @@ if st.session_state.quiz_questions is None:
             with st.spinner("🧠  Generating quiz from your knowledge base…"):
                 try:
                     from storage.session_indexes import get_session_indexes
-                    selected_docs, faiss_index, _ = get_session_indexes(
+                    selected_docs, faiss_index, bm25_index = get_session_indexes(
                         visitor_context.documents,
                         visitor_context.identity.scope,
                         selected_quiz_ids,
@@ -569,6 +569,7 @@ if st.session_state.quiz_questions is None:
                         difficulty=st.session_state.quiz_difficulty,
                         sources=selected_quiz_ids,
                         index=faiss_index,
+                        bm25_index=bm25_index,
                     )
 
                     parsed = parse_quiz_text(raw_quiz, st.session_state.quiz_num_q)

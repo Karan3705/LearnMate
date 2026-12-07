@@ -62,8 +62,8 @@ cd learnmate
 ### 2. Create the project environment and install requirements
 
 ```powershell
-py -3.11 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
 Use the same virtual-environment interpreter to install dependencies and start
@@ -91,17 +91,38 @@ DENSE_TOP_K=10
 BM25_TOP_K=10
 FINAL_TOP_K=5
 RRF_K=60
-
-# App settings
-ENV=development
-DEBUG=True
+SUPABASE_URL=https://your-project.supabase.co
+SUPABASE_SERVICE_ROLE_KEY=your_server_only_service_role_key
+SUPABASE_STORAGE_BUCKET=learnmate-private
+VISITOR_TOKEN_SECRET=replace_with_a_random_secret_at_least_32_bytes
 ```
 
-Dense FAISS retrieval and BM25 keyword retrieval use the same embedded chunks.
-Their ranked results are combined with Reciprocal Rank Fusion; the BM25 corpus is
-persisted locally under `backend/app/vectorstore/indexes/` and synchronized during
-ingestion. Existing `TOP_K` remains a compatibility fallback for dense and final
-retrieval depth when the corresponding new setting is not provided.
+Generate `VISITOR_TOKEN_SECRET` with `python -c "import secrets; print(secrets.token_urlsafe(48))"`.
+Set Python 3.12 in Streamlit Community Cloud's app settings to match local
+validation and the scheduled cleanup workflow. The root `requirements.txt`
+includes `backend/requirements.txt` so Cloud builds discover the runtime
+dependencies.
+
+### Streamlit Community Cloud deployment
+
+1. Create a **private** Supabase Storage bucket named `learnmate-private`.
+2. Deploy `backend/app/main.py` as the app's entrypoint and select Python 3.12.
+   The upload-size setting is in the repository-root `.streamlit/config.toml`.
+3. Add `GOOGLE_API_KEY`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, and
+   `VISITOR_TOKEN_SECRET` in the app's Streamlit secrets. Keep the service-role
+   key server-side; never add it to frontend code or public configuration.
+   `SUPABASE_STORAGE_BUCKET` is optional and defaults to `learnmate-private`.
+4. For scheduled cleanup, add `SUPABASE_URL` and
+   `SUPABASE_SERVICE_ROLE_KEY` as GitHub Actions repository secrets. Set
+   `SUPABASE_STORAGE_BUCKET` there only if using a bucket name other than the
+   default, then enable Actions for the repository.
+
+Dense FAISS retrieval and BM25 keyword retrieval use the same visitor-selected
+chunks. Their ranked results are combined with Reciprocal Rank Fusion. Retrieval
+indexes are rebuilt in memory for each visitor/session and are not persisted to
+the old shared local index paths. Existing `TOP_K` remains a compatibility
+fallback for dense and final retrieval depth when the corresponding new setting
+is not provided.
 
 ### Comparing retrieval methods
 

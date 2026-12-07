@@ -58,16 +58,22 @@ git clone https://github.com/your-username/learnmate.git
 cd learnmate
 ```
 
-### 2. Install Requirements
+### 2. Create the project environment and install requirements
 
-```bash
-pip install -r requirements.txt
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
 ```
+
+Use the same virtual-environment interpreter to install dependencies and start
+the app. This prevents packages installed for a different Python interpreter
+from causing `ModuleNotFoundError` errors.
 
 ### 3. Run the App
 
-```bash
-cd backend/app streamlit run  main.py
+```powershell
+Set-Location backend\app
+..\..\.venv\Scripts\python.exe -m streamlit run main.py
 ```
 
 ---
@@ -85,11 +91,49 @@ GEMINI_MODEL=gemini-2.5-flash
 
 # Retrieval settings
 MAX_CONTEXT_LENGTH=2000
-TOP_K=3
+DENSE_TOP_K=10
+BM25_TOP_K=10
+FINAL_TOP_K=5
+RRF_K=60
 
 # App settings
 ENV=development
 DEBUG=True
+```
+
+Dense FAISS retrieval and BM25 keyword retrieval use the same embedded chunks.
+Their ranked results are combined with Reciprocal Rank Fusion; the BM25 corpus is
+persisted locally under `backend/app/vectorstore/indexes/` and synchronized during
+ingestion. Existing `TOP_K` remains a compatibility fallback for dense and final
+retrieval depth when the corresponding new setting is not provided.
+
+### Comparing retrieval methods
+
+The evaluation helper compares FAISS-only, BM25-only, and hybrid RRF retrieval
+against manually labeled query/chunk pairs. It reports macro Recall@5, Recall@10,
+MRR, and mean retrieval latency in milliseconds; the result depends on the
+provided evaluation set and does not imply that one method is better.
+
+Run it from `backend/app` after loading the same embedded collection and FAISS
+index used by the app:
+
+```python
+from vectorstore.evaluation import EvaluationCase, compare_retrieval_methods
+from vectorstore.retrieval_config import HybridRetrievalConfig
+
+cases = [
+    EvaluationCase(
+        query="How does gradient descent update weights?",
+        relevant_chunk_ids={"chunk_id_from_embedded_docs"},
+    ),
+]
+report = compare_retrieval_methods(
+    cases,
+    embedded_docs,
+    faiss_index,
+    config=HybridRetrievalConfig(),
+)
+print(report)
 ```
 
 

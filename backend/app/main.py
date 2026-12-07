@@ -19,6 +19,19 @@ try:
 except Exception:
     pass
 
+# ── Download NLTK resources ────────────────────────────────────────────────────
+try:
+    import nltk
+    nltk_resources = ['punkt', 'averaged_perceptron_tagger', 'maxent_ne_chunker', 
+                      'wordnet', 'stopwords', 'universal_tagset', 'punkt_tab']
+    for resource in nltk_resources:
+        try:
+            nltk.download(resource, quiet=True)
+        except Exception:
+            pass
+except Exception:
+    pass
+
 # ── Page config ────────────────────────────────────────────────────────────────
 st.set_page_config(
     page_title="Learn Mate",
@@ -990,6 +1003,8 @@ with tab_ingest:
         if not pdf_paths and not yt_urls:
             st.error("Please add at least one PDF or YouTube URL before running.")
         else:
+            progress_bar = None
+            status = None
             try:
                 from ingestion.document_manager import DocumentManager
                 from processing.transcript_cleaner import clean_documents
@@ -1039,6 +1054,8 @@ with tab_ingest:
                     progress_bar.progress(65, text="🧠  Embedding…")
                     embedding_model = EmbeddingModel()
                     embedded_docs   = embedding_model.embed_documents(chunks)
+                    from vectorstore.bm25 import get_bm25_index
+                    get_bm25_index().sync_documents(embedded_docs)
                     progress_bar.progress(95, text="🧠  Embeddings ready!")
                     st.markdown(
                         f'<div class="status-line status-line-ok">✅ Embedded {len(embedded_docs)} documents</div>',
@@ -1070,7 +1087,10 @@ with tab_ingest:
                 st.rerun()
 
             except Exception as e:
-                progress_bar.empty()
+                if progress_bar is not None:
+                    progress_bar.empty()
+                if status is not None:
+                    status.update(label=f"❌ Error: {str(e)}", state="error")
                 st.error(f"❌ Pipeline error: {e}")
                 st.exception(e)
 
@@ -1343,6 +1363,8 @@ with tab_quiz:
                     st.session_state.quiz_topic = topic_val
                     st.session_state.quiz_num_q = int(quiz_num_q)
 
+                    progress_bar = None
+                    status = None
                     try:
                         from quiz.quiz_generator import QuizGenerator
                         from quiz.scoring import QuizScorer
@@ -1394,6 +1416,10 @@ with tab_quiz:
                                 st.rerun()
 
                     except Exception as e:
+                        if progress_bar is not None:
+                            progress_bar.empty()
+                        if status is not None:
+                            status.update(label=f"❌ Error: {str(e)}", state="error")
                         st.error(f"❌ Quiz generation error: {e}")
                         st.exception(e)
 

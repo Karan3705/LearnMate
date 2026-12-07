@@ -1,21 +1,19 @@
+from functools import lru_cache
+
 from sentence_transformers import SentenceTransformer
 import numpy as np
 import faiss
-import nltk
 from nltk.tokenize import word_tokenize
 from nltk import pos_tag
 
-
-nltk.download('punkt')
-nltk.download('averaged_perceptron_tagger')
-
-# -------------------------
-# Load embedding model
-# -------------------------
-model = SentenceTransformer("all-MiniLM-L6-v2")
-
 # Similarity threshold (recommended)
 SIMILARITY_THRESHOLD = 0.2
+
+
+@lru_cache(maxsize=1)
+def _get_embedding_model():
+    """Load the existing dense embedding model only when retrieval is used."""
+    return SentenceTransformer("all-MiniLM-L6-v2")
 
 
 # -------------------------
@@ -27,8 +25,11 @@ def extract_keywords(query):
     - Nouns (NN, NNS)
     - Adjectives (JJ)
     """
-    tokens = word_tokenize(query)
-    tagged = pos_tag(tokens)
+    try:
+        tokens = word_tokenize(query)
+        tagged = pos_tag(tokens)
+    except LookupError:
+        return query
 
     keywords = [
         word.lower() for word, pos in tagged
@@ -59,7 +60,7 @@ def retrieve_documents(query, index, embedded_docs, k=3):
     # -------------------------
     # Step 2: Encode query
     # -------------------------
-    query_embedding = model.encode([keyword_query])
+    query_embedding = _get_embedding_model().encode([keyword_query])
     query_vector = np.array(query_embedding).astype("float32")
 
     # Normalize for cosine similarity

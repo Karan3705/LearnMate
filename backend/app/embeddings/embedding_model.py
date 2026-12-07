@@ -1,6 +1,8 @@
 from sentence_transformers import SentenceTransformer
 from typing import List, Dict
 
+from vectorstore.document_ids import with_document_ids
+
 
 class EmbeddingModel:
     """
@@ -38,17 +40,28 @@ class EmbeddingModel:
         }
         """
 
-        texts = [doc["text"] for doc in documents]
+        identified_documents = []
+        seen_chunk_ids = set()
+        for document in documents:
+            identified = with_document_ids(document)
+            if identified["chunk_id"] in seen_chunk_ids:
+                continue
+            seen_chunk_ids.add(identified["chunk_id"])
+            identified_documents.append(identified)
+
+        texts = [doc["text"] for doc in identified_documents]
 
         embeddings = self.embed_batch(texts)
 
         embedded_docs = []
 
-        for doc, emb in zip(documents, embeddings):
+        for doc, emb in zip(identified_documents, embeddings):
             embedded_docs.append({
                 "text": doc["text"],
                 "embedding": emb,
-                "metadata": doc["metadata"]
+                "metadata": doc["metadata"],
+                "document_id": doc["document_id"],
+                "chunk_id": doc["chunk_id"],
             })
 
         return embedded_docs

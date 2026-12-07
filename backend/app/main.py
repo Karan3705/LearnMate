@@ -55,7 +55,6 @@ for key, default in {
     "available_sources": [],           # List of loaded source names (PDFs + YouTube URLs)
     "source_titles":     {},           # Map of source URL/filename to display title
     "selected_sources":  [],           # List of sources selected for quiz filtering
-    "qa_selected_document_ids": None,
     "quiz_selected_document_ids": None,
     "visitor_documents": [],
     "retrieval_cache": {},
@@ -103,15 +102,15 @@ st.session_state.doc_summary = {
     "embedded_count": sum(doc.get("chunk_count", 0) for doc in visitor_documents),
 }
 available_document_ids = [doc["document_id"] for doc in visitor_documents]
-for selection_key in ("qa_selected_document_ids", "quiz_selected_document_ids"):
-    if st.session_state.get(selection_key) is None:
-        st.session_state[selection_key] = list(available_document_ids)
-    else:
-        st.session_state[selection_key] = [
-            document_id
-            for document_id in st.session_state[selection_key]
-            if document_id in available_document_ids
-        ]
+selection_key = "quiz_selected_document_ids"
+if st.session_state.get(selection_key) is None:
+    st.session_state[selection_key] = list(available_document_ids)
+else:
+    st.session_state[selection_key] = [
+        document_id
+        for document_id in st.session_state[selection_key]
+        if document_id in available_document_ids
+    ]
 
 if st.session_state.get("history_loaded_scope") != visitor_context.identity.scope:
     try:
@@ -245,14 +244,13 @@ def _refresh_visitor_documents(context):
         "embedded_count": sum(doc.get("chunk_count", 0) for doc in documents),
     }
 
-    for key in ("qa_selected_document_ids", "quiz_selected_document_ids"):
-        selected = st.session_state.get(key)
-        if selected is None:
-            st.session_state[key] = list(document_ids)
-        else:
-            st.session_state[key] = [
-                document_id for document_id in selected if document_id in document_ids
-            ]
+    selected = st.session_state.get("quiz_selected_document_ids")
+    if selected is None:
+        st.session_state["quiz_selected_document_ids"] = list(document_ids)
+    else:
+        st.session_state["quiz_selected_document_ids"] = [
+            document_id for document_id in selected if document_id in document_ids
+        ]
     return documents
 
 
@@ -1310,9 +1308,11 @@ with tab_qa:
             unsafe_allow_html=True,
         )
     else:
-        selected_qa_ids = _render_document_selector(
-            "Q&A Sources", "qa_selected_document_ids", "qa_source"
-        )
+        ready_document_ids = [
+            document["document_id"]
+            for document in st.session_state.visitor_documents
+            if document.get("status") == "ready"
+        ]
 
         if st.session_state.chat_history:
             st.markdown('<div class="section-label">Conversation</div>', unsafe_allow_html=True)
@@ -1382,7 +1382,7 @@ with tab_qa:
                 except Exception as e:
                     st.error(f"Could not clear Q&A history: {e}")
 
-        if ask_btn and question.strip() and selected_qa_ids:
+        if ask_btn and question.strip():
             with st.spinner("🔍  Searching knowledge base & generating answer…"):
                 try:
                     from storage.session_indexes import get_session_indexes
@@ -1390,7 +1390,7 @@ with tab_qa:
                     selected_docs, faiss_index, bm25_index = get_session_indexes(
                         visitor_context.documents,
                         visitor_context.identity.scope,
-                        selected_qa_ids,
+                        ready_document_ids,
                         st.session_state.visitor_documents,
                         st.session_state.retrieval_cache,
                     )
@@ -1456,8 +1456,6 @@ with tab_qa:
                 except Exception as e:
                     st.error(f"QA error: {e}")
 
-        elif ask_btn and question.strip() and not selected_qa_ids:
-            st.warning("Select at least one Q&A source.")
         elif ask_btn:
             st.warning("Please enter a question.")
 

@@ -54,7 +54,6 @@ def _replace_visitor_state(new_scope: str) -> None:
             "source_titles",
             "selected_sources",
             "selected_document_ids",
-            "qa_selected_document_ids",
             "quiz_selected_document_ids",
             "chat_history",
             "quiz_text",

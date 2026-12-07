@@ -3,7 +3,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Union
 
 from google.genai import types
 
@@ -28,6 +28,44 @@ _TECHNICAL_HINTS = re.compile(
     flags=re.IGNORECASE,
 )
 _JSON_FENCE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", flags=re.IGNORECASE)
+_GOOGLE_API_KEY = re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")
+_SECRET_FIELD = re.compile(
+    r"(?i)\b(?:x-goog-api-key|x-api-key|api[_ -]?key|key|authorization|"
+    r"access[_ -]?token|token|password|secret)\b\s*[:=]\s*"
+    r"(?:bearer\s+)?[^\s,;]+"
+)
+_BEARER_TOKEN = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]+=*")
+_ERROR_MESSAGE_MAX_CHARS = 300
+
+
+def _safe_error_message(error: Exception) -> str:
+    message = getattr(error, "message", None)
+    if not isinstance(message, str) or not message.strip():
+        message = str(error)
+    message = _GOOGLE_API_KEY.sub("[REDACTED]", message)
+    message = _SECRET_FIELD.sub("[REDACTED]", message)
+    message = _BEARER_TOKEN.sub("Bearer [REDACTED]", message)
+    return " ".join(message.split())[:_ERROR_MESSAGE_MAX_CHARS]
+
+
+def _safe_error_status(error: Exception) -> Optional[str]:
+    status = getattr(error, "status", None)
+    if not isinstance(status, str):
+        return None
+    normalized = re.sub(r"[^A-Za-z0-9_.-]", "", status)[:64]
+    return normalized or None
+
+
+def _safe_error_code(error: Exception) -> Optional[Union[int, str]]:
+    code = getattr(error, "code", None)
+    if isinstance(code, bool):
+        return None
+    if isinstance(code, int):
+        return code
+    if isinstance(code, str):
+        normalized = re.sub(r"[^A-Za-z0-9_.-]", "", code)[:32]
+        return normalized or None
+    return None
 
 
 @dataclass(frozen=True)
@@ -165,8 +203,10 @@ class QueryRewriter:
         config: Optional[QueryRewriteConfig] = None,
     ) -> None:
         self.client = client
-        self.model_name = model_name or os.getenv(
-            "GEMINI_MODEL", "gemini-2.5-flash"
+        self.model_name = (
+            model_name
+            or os.getenv("GEMINI_MODEL")
+            or "gemini-3.5-flash-lite"
         )
         self.config = config or QueryRewriteConfig.from_env()
 
@@ -232,7 +272,6 @@ class QueryRewriter:
                 model=self.model_name,
                 contents=prompt,
                 config=types.GenerateContentConfig(
-                    temperature=0,
                     max_output_tokens=384,
                     response_mime_type="application/json",
                     http_options=types.HttpOptions(timeout=config.timeout_ms),
@@ -241,8 +280,12 @@ class QueryRewriter:
             result = self._parse_response(response.text or "")
         except Exception as error:
             logging.getLogger(__name__).warning(
-                "Query rewrite failed; using original query (%s)",
+                "Query rewrite failed; using original query "
+                "(exception=%s, status=%s, code=%s, message=%s)",
                 type(error).__name__,
+                _safe_error_status(error),
+                _safe_error_code(error),
+                _safe_error_message(error),
             )
             return plan
 

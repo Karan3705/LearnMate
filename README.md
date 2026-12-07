@@ -85,7 +85,7 @@ Create a `.env` file in the repository root (or configure Streamlit secrets) wit
 
 ```env
 GOOGLE_API_KEY=your_api_key_here
-GEMINI_MODEL=gemini-2.5-flash
+GEMINI_MODEL=gemini-3.5-flash-lite
 MAX_CONTEXT_LENGTH=2000
 DENSE_TOP_K=10
 BM25_TOP_K=10

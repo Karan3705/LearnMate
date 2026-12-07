@@ -1,8 +1,10 @@
 import json
+import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+from google.genai.errors import ClientError
 from rag.query_rewriting import QueryRewriteConfig, QueryRewriter
 
 
@@ -18,6 +20,37 @@ def make_rewriter(response_text, config=None):
 
 
 class QueryRewriterTests(unittest.TestCase):
+    def test_successful_rewrite_uses_current_default_and_compatible_config(self):
+        client = SimpleNamespace(
+            models=SimpleNamespace(
+                generate_content=Mock(
+                    return_value=SimpleNamespace(
+                        text='{"subqueries":["CNN pooling layers"]}'
+                    )
+                )
+            )
+        )
+
+        with patch.dict(os.environ, {"GEMINI_MODEL": ""}):
+            rewriter = QueryRewriter(client=client)
+        plan = rewriter.rewrite("Explain CNNs and pooling.")
+
+        self.assertEqual(rewriter.model_name, "gemini-3.5-flash-lite")
+        self.assertEqual(plan.subqueries, ["CNN pooling layers"])
+        request = client.models.generate_content.call_args
+        self.assertEqual(request.kwargs["model"], "gemini-3.5-flash-lite")
+        generation_config = request.kwargs["config"]
+        self.assertIsNone(generation_config.temperature)
+        self.assertEqual(generation_config.max_output_tokens, 384)
+        self.assertEqual(generation_config.response_mime_type, "application/json")
+        self.assertEqual(generation_config.http_options.timeout, 8000)
+
+    def test_configured_model_environment_value_is_preserved(self):
+        with patch.dict(os.environ, {"GEMINI_MODEL": "configured-model"}):
+            rewriter = QueryRewriter(client=object())
+
+        self.assertEqual(rewriter.model_name, "configured-model")
+
     def test_follow_up_uses_recent_history_for_standalone_dense_query(self):
         rewriter, client = make_rewriter(
             '{"standalone_query": "Why the chain rule computes gradients '
@@ -183,6 +216,61 @@ class QueryRewriterTests(unittest.TestCase):
         self.assertIn("Explain backpropagation.", plan.conversation_context)
         self.assertEqual(client.models.generate_content.call_count, 1)
 
+    def test_empty_rewritten_query_is_ignored(self):
+        for response_text in (
+            '{"standalone_query":"   "}',
+            '{"standalone_query":42}',
+        ):
+            with self.subTest(response_text=response_text):
+                rewriter, client = make_rewriter(response_text)
+
+                plan = rewriter.rewrite(
+                    "Why do we use the chain rule here?",
+                    conversation_history=[
+                        {
+                            "question": "Explain backpropagation.",
+                            "answer": "It uses derivatives.",
+                        }
+                    ],
+                )
+
+                self.assertIsNone(plan.contextual_query)
+                self.assertEqual(plan.dense_queries, [plan.original_query])
+                client.models.generate_content.assert_called_once()
+
+    def test_client_error_logs_sanitized_details_and_falls_back(self):
+        api_key = "AIzaSyA123456789012345678901234567890"
+        error = ClientError(
+            400,
+            {
+                "error": {
+                    "status": "INVALID_ARGUMENT",
+                    "message": (
+                        f"Unsupported temperature; api_key={api_key}; "
+                        f"Authorization: Bearer sensitive-token; {'x' * 400}"
+                    ),
+                }
+            },
+        )
+        client = SimpleNamespace(
+            models=SimpleNamespace(generate_content=Mock(side_effect=error))
+        )
+        rewriter = QueryRewriter(client=client)
+
+        with self.assertLogs("rag.query_rewriting", level="WARNING") as logs:
+            plan = rewriter.rewrite("How do CNNs extract features?")
+
+        self.assertEqual(plan.dense_queries, [plan.original_query])
+        self.assertEqual(plan.bm25_queries, [plan.original_query])
+        log_message = logs.records[0].getMessage()
+        self.assertIn("exception=ClientError", log_message)
+        self.assertIn("status=INVALID_ARGUMENT", log_message)
+        self.assertIn("code=400", log_message)
+        self.assertIn("Unsupported temperature", log_message)
+        self.assertNotIn(api_key, log_message)
+        self.assertNotIn("sensitive-token", log_message)
+        self.assertLessEqual(len(logs.records[0].args[3]), 300)
+
     def test_gemini_exception_falls_back_to_original_query(self):
         client = SimpleNamespace(
             models=SimpleNamespace(
@@ -191,11 +279,14 @@ class QueryRewriterTests(unittest.TestCase):
         )
         rewriter = QueryRewriter(client=client)
 
-        plan = rewriter.rewrite("How do CNNs extract features?")
+        with self.assertLogs("rag.query_rewriting", level="WARNING") as logs:
+            plan = rewriter.rewrite("How do CNNs extract features?")
 
         self.assertEqual(plan.dense_queries, [plan.original_query])
         self.assertEqual(plan.bm25_queries, [plan.original_query])
         client.models.generate_content.assert_called_once()
+        self.assertIn("exception=TimeoutError", logs.output[0])
+        self.assertIn("message=timeout", logs.output[0])
 
     def test_topic_mode_does_not_use_conversational_context(self):
         rewriter, client = make_rewriter(

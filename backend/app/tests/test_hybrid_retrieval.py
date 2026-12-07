@@ -893,6 +893,14 @@ class QAPipelineTests(unittest.TestCase):
 
         self.assertEqual(answer, "It calculates gradients.")
         self.assertEqual(sources, [document])
+        rewriter_class.assert_called_once_with(
+            client=fake_client,
+            model_name=qa_module.QUERY_REWRITE_MODEL,
+        )
+        self.assertEqual(
+            fake_client.models.generate_content.call_args.kwargs["model"],
+            qa_module.MODEL_NAME,
+        )
         self.assertEqual(retrieve.call_args.args[0], original_query)
         self.assertEqual(
             retrieve.call_args.kwargs["dense_queries"],

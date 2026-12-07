@@ -33,6 +33,10 @@ API_KEY = os.getenv("GOOGLE_API_KEY")
 client = genai.Client(api_key=API_KEY) if API_KEY else None
 
 MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+# Keep the rewrite default current without changing answer generation's default.
+QUERY_REWRITE_MODEL = (
+    os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite"
+)
 
 _GREETINGS = {
     "hi",
@@ -102,7 +106,7 @@ def qa_pipeline(
 
     rewrite_plan = QueryRewriter(
         client=client,
-        model_name=MODEL_NAME,
+        model_name=QUERY_REWRITE_MODEL,
     ).rewrite(query, conversation_history=conversation_history)
 
     config = HybridRetrievalConfig.from_env()

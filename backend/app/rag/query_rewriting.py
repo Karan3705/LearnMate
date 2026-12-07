@@ -79,7 +79,7 @@ class QueryRewriteConfig:
     max_subqueries: int = 3
     max_expansion_terms: int = 10
     max_conversation_messages: int = 6
-    timeout_ms: int = 8000
+    timeout_ms: int = 15000
     max_input_chars: int = 6000
 
     @classmethod
@@ -109,7 +109,7 @@ class QueryRewriteConfig:
             max_conversation_messages=int(
                 os.getenv("MAX_CONVERSATION_MESSAGES", "6")
             ),
-            timeout_ms=int(os.getenv("QUERY_REWRITE_TIMEOUT_MS", "8000")),
+            timeout_ms=int(os.getenv("QUERY_REWRITE_TIMEOUT_MS", "15000")),
             max_input_chars=int(os.getenv("QUERY_REWRITE_MAX_INPUT_CHARS", "6000")),
         )
         if min(

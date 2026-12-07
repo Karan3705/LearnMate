@@ -31,7 +31,7 @@ class QueryRewriterTests(unittest.TestCase):
             )
         )
 
-        with patch.dict(os.environ, {"GEMINI_MODEL": ""}):
+        with patch.dict(os.environ, {}, clear=True):
             rewriter = QueryRewriter(client=client)
         plan = rewriter.rewrite("Explain CNNs and pooling.")
 
@@ -43,7 +43,7 @@ class QueryRewriterTests(unittest.TestCase):
         self.assertIsNone(generation_config.temperature)
         self.assertEqual(generation_config.max_output_tokens, 384)
         self.assertEqual(generation_config.response_mime_type, "application/json")
-        self.assertEqual(generation_config.http_options.timeout, 8000)
+        self.assertEqual(generation_config.http_options.timeout, 15000)
 
     def test_configured_model_environment_value_is_preserved(self):
         with patch.dict(os.environ, {"GEMINI_MODEL": "configured-model"}):

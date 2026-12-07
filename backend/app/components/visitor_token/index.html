@@ -1,0 +1,46 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <script>
+      const STORAGE_KEY = "learnmate.visitor_token.v1";
+      const MISSING = "__LEARNMATE_VISITOR_TOKEN_MISSING__";
+
+      function sendValue(value) {
+        window.parent.postMessage({
+          isStreamlitMessage: true,
+          type: "streamlit:setComponentValue",
+          value: value
+        }, "*");
+      }
+
+      function handleRender(event) {
+        const message = event.data;
+        if (!message || message.type !== "streamlit:render") return;
+
+        const suppliedToken = message.args && message.args.issued_token;
+        let storedToken = null;
+        try {
+          storedToken = window.localStorage.getItem(STORAGE_KEY);
+          if (suppliedToken) {
+            window.localStorage.setItem(STORAGE_KEY, suppliedToken);
+            storedToken = suppliedToken;
+          }
+        } catch (_error) {
+          sendValue("__LEARNMATE_VISITOR_TOKEN_STORAGE_UNAVAILABLE__");
+          return;
+        }
+
+        sendValue(storedToken || MISSING);
+      }
+
+      window.addEventListener("message", handleRender);
+      window.parent.postMessage({
+        isStreamlitMessage: true,
+        type: "streamlit:componentReady",
+        apiVersion: 1
+      }, "*");
+    </script>
+  </head>
+  <body></body>
+</html>

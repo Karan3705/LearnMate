@@ -1,6 +1,7 @@
 import streamlit as st
 import sys
 import os
+import time
 
 # ── Path setup ────────────────────────────────────────────────────────────────
 _HERE    = os.path.dirname(os.path.abspath(__file__))   # .../backend/pages
@@ -24,6 +25,25 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+from storage.visitor_context import initialize_visitor_context
+from storage.supabase_storage import SupabaseStorageError
+
+try:
+    visitor_context = initialize_visitor_context()
+    visitor_documents = [
+        document
+        for document in visitor_context.documents.list_documents()
+        if document.get("status") == "ready"
+    ]
+except (RuntimeError, ValueError, SupabaseStorageError) as error:
+    st.error(f"Visitor storage is unavailable: {error}")
+    st.stop()
+
+if st.session_state.get("quiz_history_scope") != visitor_context.identity.scope:
+    st.session_state.quiz_history = visitor_context.history.load_quizzes()
+    st.session_state.quiz_history_scope = visitor_context.identity.scope
+st.session_state.setdefault("retrieval_cache", {})
 
 # ── CSS (same design system as main.py) ───────────────────────────────────────
 st.markdown("""
@@ -251,6 +271,9 @@ for key, default in {
     "quiz_answers":   {},     # {q_index: chosen_letter}  e.g. {0: "A"}
     "quiz_submitted": False,
     "quiz_score":     None,   # result dict from QuizScorer
+    "quiz_id":        None,
+    "quiz_record":    None,
+    "quiz_selected_document_ids": None,
     # settings
     "quiz_topic":      "",
     "quiz_num_q":      5,
@@ -335,31 +358,33 @@ def reset_quiz():
     st.session_state.quiz_answers   = {}
     st.session_state.quiz_submitted = False
     st.session_state.quiz_score     = None
+    st.session_state.quiz_id        = None
+    st.session_state.quiz_record    = None
 
 
 # ── Sidebar ────────────────────────────────────────────────────────────────────
 with st.sidebar:
     st.markdown('<div class="section-label">System</div>', unsafe_allow_html=True)
 
-    if st.session_state.get("pipeline_ready"):
-        st.markdown('<span class="pill pill-green">● PIPELINE READY</span>', unsafe_allow_html=True)
-        s = st.session_state.get("doc_summary", {})
+    if visitor_documents:
+        st.markdown('<span class="pill pill-green">● SOURCES READY</span>', unsafe_allow_html=True)
         st.markdown("<br>", unsafe_allow_html=True)
         cols = st.columns(2)
         with cols[0]:
-            st.metric("PDFs", s.get("pdf_count", "—"))
+            st.metric(
+                "PDFs",
+                sum(1 for document in visitor_documents if document.get("source_type") == "pdf"),
+            )
         with cols[1]:
-            st.metric("Videos", s.get("youtube_count", "—"))
-        st.markdown(
-            f'<div class="info-card" style="margin-top:.8rem">'
-            f'<div class="label">Chunks</div>{s.get("total_chunks","—")}</div>',
-            unsafe_allow_html=True,
-        )
+            st.metric(
+                "Videos",
+                sum(1 for document in visitor_documents if document.get("source_type") == "youtube"),
+            )
     else:
-        st.markdown('<span class="pill pill-orange">○ NOT READY</span>', unsafe_allow_html=True)
+        st.markdown('<span class="pill pill-orange">○ NO SOURCES</span>', unsafe_allow_html=True)
         st.markdown(
             '<div class="notice" style="margin-top:.8rem">'
-            'Go to the main page, add sources, and run the pipeline first.</div>',
+            'Go to the main page and add sources first.</div>',
             unsafe_allow_html=True,
         )
 
@@ -409,27 +434,95 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ── Guard ──────────────────────────────────────────────────────────────────────
-if not st.session_state.get("pipeline_ready"):
+if not visitor_documents:
     st.markdown("""
     <div style="text-align:center;padding:3rem 1rem">
       <div style="font-size:3rem;margin-bottom:1rem">🔒</div>
       <div style="font-family:var(--mono);font-size:0.8rem;color:var(--muted);
-                  letter-spacing:0.1em;text-transform:uppercase">Pipeline not ready</div>
+                  letter-spacing:0.1em;text-transform:uppercase">No sources available</div>
       <div style="color:var(--muted);font-size:0.9rem;margin-top:0.5rem">
-        Go to the <strong>main page</strong>, upload your PDFs / YouTube links,
-        and run the pipeline first.
+        Go to the <strong>main page</strong> and upload PDFs or YouTube links first.
       </div>
     </div>
     """, unsafe_allow_html=True)
     st.stop()
 
-embedded_docs = st.session_state.get("embedded_docs", [])
-
-
 # ══════════════════════════════════════════════════════════════════════════════
 # STATE 1 — Generate
 # ══════════════════════════════════════════════════════════════════════════════
 if st.session_state.quiz_questions is None:
+
+    st.markdown('<div class="section-label">Quiz Sources</div>', unsafe_allow_html=True)
+    available_document_ids = {
+        document["document_id"] for document in visitor_documents
+    }
+    selected_ids = st.session_state.quiz_selected_document_ids
+    if selected_ids is None:
+        selected_ids = set(available_document_ids)
+    else:
+        selected_ids = set(selected_ids) & available_document_ids
+
+    source_columns = st.columns(2)
+    selected_quiz_ids = []
+    for index, document in enumerate(visitor_documents):
+        document_id = document["document_id"]
+        widget_key = f"page_quiz_source_{document_id}"
+        if widget_key not in st.session_state:
+            st.session_state[widget_key] = document_id in selected_ids
+        title = (
+            document.get("title")
+            or document.get("filename")
+            or document_id
+        )
+        with source_columns[index % 2]:
+            if st.checkbox(title, key=widget_key):
+                selected_quiz_ids.append(document_id)
+    st.session_state.quiz_selected_document_ids = selected_quiz_ids
+
+    if st.session_state.quiz_history:
+        st.markdown('<div class="section-label">Quiz History</div>', unsafe_allow_html=True)
+        for quiz_record in reversed(st.session_state.quiz_history):
+            attempts = quiz_record.get("attempts", [])
+            latest = attempts[-1].get("result") if attempts else None
+            score_label = (
+                f"{latest.get('score')}/{latest.get('total')}"
+                if isinstance(latest, dict)
+                else "not submitted"
+            )
+            st.caption(
+                f"{quiz_record.get('topic', 'Quiz')} · "
+                f"{len(attempts)} attempt(s) · {score_label}"
+            )
+            if st.button(
+                "Resume / retake",
+                key=f"page_resume_quiz_{quiz_record.get('quiz_id')}",
+            ):
+                raw_quiz = quiz_record.get("quiz_text", "")
+                num_questions = quiz_record.get(
+                    "num_questions", st.session_state.quiz_num_q
+                )
+                parsed_quiz = parse_quiz_text(raw_quiz, num_questions)
+                if parsed_quiz:
+                    st.session_state.quiz_id = quiz_record["quiz_id"]
+                    st.session_state.quiz_record = quiz_record
+                    st.session_state.quiz_topic = quiz_record.get("topic", "")
+                    st.session_state.quiz_difficulty = quiz_record.get(
+                        "difficulty", "medium"
+                    )
+                    st.session_state.quiz_num_q = num_questions
+                    st.session_state.quiz_raw = raw_quiz
+                    st.session_state.quiz_questions = parsed_quiz
+                    st.session_state.quiz_answers = (
+                        {}
+                        if attempts
+                        else {
+                            int(key) - 1: value
+                            for key, value in quiz_record.get("draft_answers", {}).items()
+                        }
+                    )
+                    st.session_state.quiz_submitted = False
+                    st.session_state.quiz_score = None
+                    st.rerun()
 
     col_cfg, col_btn = st.columns([3, 1], gap="large")
     with col_cfg:
@@ -454,42 +547,62 @@ if st.session_state.quiz_questions is None:
 
     if gen_btn:
         topic = st.session_state.quiz_topic.strip() or "general knowledge from the material"
-        with st.spinner("🧠  Generating quiz from your knowledge base…"):
-            try:
-                quiz_gen, _, _ = load_quiz_modules()
+        if not selected_quiz_ids:
+            st.error("Select at least one source for this quiz.")
+        else:
+            with st.spinner("🧠  Generating quiz from your knowledge base…"):
+                try:
+                    from storage.session_indexes import get_session_indexes
+                    selected_docs, faiss_index, _ = get_session_indexes(
+                        visitor_context.documents,
+                        visitor_context.identity.scope,
+                        selected_quiz_ids,
+                        visitor_documents,
+                        st.session_state.retrieval_cache,
+                    )
+                    quiz_gen, quiz_scorer, _ = load_quiz_modules()
 
-                from vectorstore.retrieval_service import document_ids_for_sources
+                    raw_quiz = quiz_gen.generate_quiz(
+                        query=topic,
+                        embedded_docs=selected_docs,
+                        num_questions=st.session_state.quiz_num_q,
+                        difficulty=st.session_state.quiz_difficulty,
+                        sources=selected_quiz_ids,
+                        index=faiss_index,
+                    )
 
-                selected_sources = st.session_state.page_quiz_sources
-                selected_document_ids = document_ids_for_sources(
-                    embedded_docs, selected_sources
-                )
-                raw_quiz = quiz_gen.generate_quiz(
-                    query=topic,
-                    embedded_docs=embedded_docs,
-                    num_questions=st.session_state.quiz_num_q,
-                    difficulty=st.session_state.quiz_difficulty,
-                    sources=selected_sources,
-                    selected_document_ids=selected_document_ids,
-                    user_id=st.session_state.get("retrieval_user_id"),
-                    retrieval_index=st.session_state.get("retrieval_index"),
-                )
+                    parsed = parse_quiz_text(raw_quiz, st.session_state.quiz_num_q)
+                    if not parsed:
+                        st.error("❌ Could not parse quiz questions. Check the raw output below and try again.")
+                        with st.expander("Raw LLM output"):
+                            st.text(raw_quiz)
+                    else:
+                        quiz_record = visitor_context.history.save_quiz({
+                            "topic": topic,
+                            "difficulty": st.session_state.quiz_difficulty,
+                            "num_questions": st.session_state.quiz_num_q,
+                            "quiz_text": raw_quiz,
+                            "quiz_parsed": quiz_scorer.parse_quiz(raw_quiz),
+                            "selected_document_ids": selected_quiz_ids,
+                            "attempts": [],
+                            "draft_answers": {},
+                        })
+                        st.session_state.quiz_id = quiz_record["quiz_id"]
+                        st.session_state.quiz_record = quiz_record
+                        st.session_state.quiz_history = [
+                            item for item in st.session_state.quiz_history
+                            if item.get("quiz_id") != quiz_record["quiz_id"]
+                        ]
+                        st.session_state.quiz_history.append(quiz_record)
+                        st.session_state.quiz_raw       = raw_quiz
+                        st.session_state.quiz_questions = parsed
+                        st.session_state.quiz_answers   = {}
+                        st.session_state.quiz_submitted = False
+                        st.rerun()
 
-                parsed = parse_quiz_text(raw_quiz, st.session_state.quiz_num_q)
-                if not parsed:
-                    st.error("❌ Could not parse quiz questions. Check the raw output below and try again.")
-                    with st.expander("Raw LLM output"):
-                        st.text(raw_quiz)
-                else:
-                    st.session_state.quiz_raw       = raw_quiz
-                    st.session_state.quiz_questions = parsed
-                    st.session_state.quiz_answers   = {}
-                    st.session_state.quiz_submitted = False
-                    st.rerun()
-
-            except Exception as e:
-                st.error(f"❌ Failed to generate quiz: {e}")
-                st.exception(e)
+                except Exception as e:
+                    st.error(f"❌ Failed to generate quiz: {e}")
+                    st.exception(e)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -499,7 +612,8 @@ elif not st.session_state.quiz_submitted:
 
     questions = st.session_state.quiz_questions
     total     = len(questions)
-    answered  = len(st.session_state.quiz_answers)
+    previous_answers = dict(st.session_state.quiz_answers)
+    answered  = len(previous_answers)
 
     # Progress bar
     col_prog, col_pill = st.columns([4, 1])
@@ -546,6 +660,24 @@ elif not st.session_state.quiz_submitted:
 
         st.markdown("<br>", unsafe_allow_html=True)
 
+    if st.session_state.quiz_answers != previous_answers:
+        quiz_record = dict(st.session_state.quiz_record)
+        quiz_record["draft_answers"] = {
+            str(index + 1): answer
+            for index, answer in st.session_state.quiz_answers.items()
+        }
+        try:
+            quiz_record = visitor_context.history.save_quiz(quiz_record)
+        except SupabaseStorageError as error:
+            st.error(f"Could not save quiz progress: {error}")
+        else:
+            st.session_state.quiz_record = quiz_record
+            st.session_state.quiz_history = [
+                item for item in st.session_state.quiz_history
+                if item.get("quiz_id") != quiz_record["quiz_id"]
+            ]
+            st.session_state.quiz_history.append(quiz_record)
+
     # Submit button — disabled until all answered
     all_answered = len(st.session_state.quiz_answers) == total
     col_sub, col_hint = st.columns([2, 4])
@@ -565,9 +697,31 @@ elif not st.session_state.quiz_submitted:
         try:
             _, quiz_scorer, _ = load_quiz_modules()
             result = quiz_scorer.evaluate(st.session_state.quiz_raw, user_answers_indexed)
-            st.session_state.quiz_score     = result
-            st.session_state.quiz_submitted = True
-            st.rerun()
+            quiz_record = dict(st.session_state.quiz_record)
+            attempts = list(quiz_record.get("attempts", []))
+            attempts.append({
+                "answers": {
+                    str(index + 1): answer
+                    for index, answer in st.session_state.quiz_answers.items()
+                },
+                "result": result,
+                "submitted_at": time.time(),
+            })
+            quiz_record["attempts"] = attempts
+            try:
+                quiz_record = visitor_context.history.save_quiz(quiz_record)
+            except SupabaseStorageError as error:
+                st.error(f"Could not save quiz results: {error}")
+            else:
+                st.session_state.quiz_record = quiz_record
+                st.session_state.quiz_history = [
+                    item for item in st.session_state.quiz_history
+                    if item.get("quiz_id") != quiz_record["quiz_id"]
+                ]
+                st.session_state.quiz_history.append(quiz_record)
+                st.session_state.quiz_score = result
+                st.session_state.quiz_submitted = True
+                st.rerun()
         except Exception as e:
             st.error(f"❌ Scoring error: {e}")
             st.exception(e)

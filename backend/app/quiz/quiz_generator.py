@@ -1,124 +1,9 @@
 import os
-import re
-import secrets
-from difflib import SequenceMatcher
-from typing import Any, Dict, Iterable, List, Optional, Sequence
-
 from google import genai
 
-from rag.query_rewriting import QueryRewriter
-from vectorstore.retrieval_config import HybridRetrievalConfig
-from vectorstore.retrieval_service import (
-    SessionRetrievalIndex,
-    document_ids_for_sources,
-    retrieve_relevant_chunks,
-)
-
-
-_QUESTION_HEADER = re.compile(r"(?im)^\s*Question\s+\d+\s*:\s*$")
-_SOURCE_CHUNK = re.compile(
-    r"^\s*Source\s+chunk(?:\s+ID)?\s*:\s*(\S+)\s*$",
-    flags=re.IGNORECASE,
-)
-_OPTION_OR_ANSWER = re.compile(r"^\s*(?:[A-D]\)|Answer\s*:)", flags=re.IGNORECASE)
-
-
-def build_retrieval_queries(
-    topic: str, additional_queries: Optional[Sequence[str]] = None
-) -> List[str]:
-    """Create distinct search queries to cover broad quiz topics."""
-    primary = topic.strip()
-    if not primary:
-        return []
-
-    parts = [
-        part.strip()
-        for part in re.split(r"[,;\n]|\s+\band\b\s+", primary, flags=re.IGNORECASE)
-        if part.strip()
-    ]
-    if len(parts) > 1:
-        candidates = [primary] + parts
-    elif primary.casefold() in {"operating system", "operating systems", "os"}:
-        candidates = [
-            primary,
-            "Operating system fundamentals, processes, and CPU scheduling",
-            "Operating system memory management and virtual memory",
-            "Operating system file systems, synchronization, and deadlocks",
-        ]
-    else:
-        candidates = [
-            primary,
-            f"{primary} key concepts",
-            f"{primary} applications and examples",
-        ]
-    candidates.extend(additional_queries or [])
-
-    unique_queries = []
-    seen = set()
-    for candidate in candidates:
-        normalized = " ".join(candidate.split())
-        key = normalized.casefold()
-        if normalized and key not in seen:
-            seen.add(key)
-            unique_queries.append(normalized)
-    return unique_queries[:6]
-
-
-def _deduplicate_quiz_questions(quiz_text: str, max_questions: int) -> str:
-    """Drop repeated source chunks and near-duplicate question wording."""
-    headers = list(_QUESTION_HEADER.finditer(quiz_text))
-    if not headers:
-        return quiz_text.strip()
-
-    seen_chunks = set()
-    seen_question_texts = []
-    unique_blocks = []
-    for position, header in enumerate(headers):
-        end = headers[position + 1].start() if position + 1 < len(headers) else len(quiz_text)
-        lines = quiz_text[header.end():end].strip().splitlines()
-        source_chunk_id = None
-        cleaned_lines = []
-        question_lines = []
-        reading_question = True
-
-        for line in lines:
-            source_match = _SOURCE_CHUNK.match(line)
-            if source_match:
-                source_chunk_id = source_match.group(1)
-                continue
-            if _OPTION_OR_ANSWER.match(line):
-                reading_question = False
-            elif reading_question:
-                question_lines.append(line.strip())
-            cleaned_lines.append(line.rstrip())
-
-        normalized_question = re.sub(
-            r"[^a-z0-9]+", " ", " ".join(question_lines).casefold()
-        ).strip()
-        if not normalized_question:
-            continue
-        if source_chunk_id and source_chunk_id in seen_chunks:
-            continue
-        is_near_duplicate = any(
-            len(normalized_question) >= 24
-            and len(previous) >= 24
-            and SequenceMatcher(None, normalized_question, previous).ratio() >= 0.9
-            for previous in seen_question_texts
-        )
-        if is_near_duplicate:
-            continue
-
-        if source_chunk_id:
-            seen_chunks.add(source_chunk_id)
-        seen_question_texts.append(normalized_question)
-        unique_blocks.append(
-            f"Question {len(unique_blocks) + 1}:\n" + "\n".join(cleaned_lines).strip()
-        )
-        if len(unique_blocks) == max_questions:
-            break
-
-    return "\n\n".join(unique_blocks)
-
+# vector retrieval (reuse same pipeline idea)
+from vectorstore.retrieval import retrieve_documents
+from vectorstore.vectordb import create_faiss_index
 
 class QuizGenerator:
     """Generate quizzes from chunks returned by the shared retrieval service."""
@@ -141,68 +26,53 @@ class QuizGenerator:
             return "a balanced mix of easy, medium, and hard questions"
         return "general questions"
 
+    # -------------------------
+    # Filter Sources
+    # -------------------------
+    def filter_docs(self, docs, sources):
+
+        if sources is None:
+            return docs
+
+        selected_sources = set(sources)
+        filtered = []
+        for d in docs:
+            metadata = d.get("metadata", {})
+            source_type = metadata.get("source")
+            if d.get("document_id") in selected_sources:
+                filtered.append(d)
+            elif source_type == "pdf" and metadata.get("filename") in selected_sources:
+                filtered.append(d)
+            elif source_type == "youtube" and metadata.get("video_url") in selected_sources:
+                filtered.append(d)
+        return filtered
+
+    # -------------------------
+    # Generate Quiz
+    # -------------------------
     def generate_quiz(
         self,
-        query: str,
-        embedded_docs: List[Dict[str, Any]],
-        num_questions: int = 5,
-        difficulty: str = "medium",
-        sources: Optional[Iterable[str]] = None,
-        selected_document_ids: Optional[Iterable[str]] = None,
-        user_id: Optional[str] = None,
-        retrieval_index: Optional[SessionRetrievalIndex] = None,
-        retrieval_queries: Optional[Sequence[str]] = None,
-    ) -> str:
-        if retrieval_index is None:
-            user_id = secrets.token_urlsafe(32)
-            retrieval_index = SessionRetrievalIndex(user_id)
-            retrieval_index.sync_documents(embedded_docs)
-        elif user_id is None:
-            raise ValueError("user_id is required with a session retrieval index")
-        else:
-            retrieval_index.authorize(user_id)
-            retrieval_index.sync_documents(embedded_docs)
+        query,
+        embedded_docs,
+        num_questions=5,
+        difficulty="medium",
+        sources=None,
+        index=None,
+    ):
 
-        if selected_document_ids is None:
-            selected_document_ids = document_ids_for_sources(
-                retrieval_index.documents, sources
-            )
-        elif sources is not None:
-            selected_source_ids = document_ids_for_sources(
-                retrieval_index.documents, sources
-            )
-            selected_document_ids = set(selected_document_ids).intersection(
-                selected_source_ids
-            )
+        # Step 1: Filter docs
+        docs = self.filter_docs(embedded_docs, sources)
 
         if not retrieval_index.documents:
             return "No documents available"
+        if index is None:
+            index = create_faiss_index(docs)
 
-        query_rewriter = QueryRewriter(
-            client=self.client,
-            model_name=self.model,
-        )
-        rewrite_plan = query_rewriter.rewrite(query, topic_mode=True)
-        fallback_queries = build_retrieval_queries(
-            query, retrieval_queries
-        )[1:]
-        query_candidates = [
-            *(retrieval_queries or []),
-            *(rewrite_plan.subqueries or fallback_queries),
-        ]
-        topic_queries = []
-        seen_topic_queries = {query.casefold()}
-        for candidate in query_candidates:
-            normalized = " ".join(candidate.split())
-            key = normalized.casefold()
-            if normalized and key not in seen_topic_queries:
-                seen_topic_queries.add(key)
-                topic_queries.append(normalized)
-            if len(topic_queries) >= query_rewriter.config.max_subqueries:
-                break
+        # -------------------------
+        # Step 3: Retrieve
+        # -------------------------
 
-        config = HybridRetrievalConfig.from_env()
-        retrieved = retrieve_relevant_chunks(
+        retrieved = retrieve_documents(
             query,
             selected_document_ids,
             user_id,

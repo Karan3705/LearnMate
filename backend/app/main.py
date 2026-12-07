@@ -2,6 +2,11 @@ import streamlit as st
 import sys
 import os
 import time
+import hashlib
+import html
+import tempfile
+import re
+from urllib.parse import parse_qs, urlparse
 import secrets
 
 # app.py lives inside backend/ — add backend/ to path so all submodules resolve
@@ -50,7 +55,11 @@ for key, default in {
     "available_sources": [],           # List of loaded source names (PDFs + YouTube URLs)
     "source_titles":     {},           # Map of source URL/filename to display title
     "selected_sources":  [],           # List of sources selected for quiz filtering
-    "page_quiz_sources": [],
+    "qa_selected_document_ids": None,
+    "quiz_selected_document_ids": None,
+    "visitor_documents": [],
+    "retrieval_cache": {},
+    "quiz_history": [],
     "chat_history":      [],
     "processing":        False,
     "yt_inputs":         [""],
@@ -62,6 +71,8 @@ for key, default in {
     "quiz_parsed":       [],
     "quiz_user_answers": {},
     "quiz_result":       None,
+    "quiz_id":           None,
+    "quiz_record":       None,
     "quiz_phase":        "config",   # config | answering | results
     "quiz_topic":        "",
     "quiz_num_q":        5,
@@ -71,8 +82,211 @@ for key, default in {
     if key not in st.session_state:
         st.session_state[key] = default
 
-if "retrieval_user_id" not in st.session_state:
-    st.session_state.retrieval_user_id = secrets.token_urlsafe(32)
+from storage.visitor_context import initialize_visitor_context
+from storage.supabase_storage import SupabaseStorageError
+
+try:
+    visitor_context = initialize_visitor_context()
+    visitor_documents = visitor_context.documents.list_documents()
+except (RuntimeError, ValueError, SupabaseStorageError) as e:
+    st.error(f"Visitor storage is unavailable: {e}")
+    st.stop()
+
+st.session_state.visitor_documents = visitor_documents
+st.session_state.pipeline_ready = any(
+    document.get("status") == "ready" for document in visitor_documents
+)
+st.session_state.doc_summary = {
+    "pdf_count": sum(doc.get("source_type") == "pdf" for doc in visitor_documents),
+    "youtube_count": sum(doc.get("source_type") == "youtube" for doc in visitor_documents),
+    "total_chunks": sum(doc.get("chunk_count", 0) for doc in visitor_documents),
+    "embedded_count": sum(doc.get("chunk_count", 0) for doc in visitor_documents),
+}
+available_document_ids = [doc["document_id"] for doc in visitor_documents]
+for selection_key in ("qa_selected_document_ids", "quiz_selected_document_ids"):
+    if st.session_state.get(selection_key) is None:
+        st.session_state[selection_key] = list(available_document_ids)
+    else:
+        st.session_state[selection_key] = [
+            document_id
+            for document_id in st.session_state[selection_key]
+            if document_id in available_document_ids
+        ]
+
+if st.session_state.get("history_loaded_scope") != visitor_context.identity.scope:
+    try:
+        st.session_state.chat_history = visitor_context.history.load_qa_history()
+        st.session_state.quiz_history = visitor_context.history.load_quizzes()
+    except SupabaseStorageError as e:
+        st.error(f"Could not restore visitor history: {e}")
+        st.stop()
+    st.session_state.history_loaded_scope = visitor_context.identity.scope
+
+
+@st.cache_resource
+def _load_embedding_model():
+    from embeddings.embedding_model import EmbeddingModel
+    return EmbeddingModel()
+
+
+def _scope_chunks(chunks, document_id):
+    scoped_chunks = []
+    for chunk in chunks:
+        metadata = dict(chunk.get("metadata", {}))
+        metadata["document_id"] = document_id
+        scoped_chunk = dict(chunk)
+        scoped_chunk["metadata"] = metadata
+        scoped_chunk["document_id"] = document_id
+        scoped_chunks.append(scoped_chunk)
+    return scoped_chunks
+
+
+def _ingest_pdf(context, uploaded_file, existing_documents):
+    pdf_bytes = uploaded_file.getvalue()
+    digest = hashlib.sha256(pdf_bytes).hexdigest()
+    if any(doc.get("content_sha256") == digest for doc in existing_documents):
+        return False
+
+    if len(pdf_bytes) > 25 * 1024 * 1024:
+        raise ValueError(f"{uploaded_file.name} exceeds the 25 MB per-PDF limit.")
+
+    from ingestion.document_manager import DocumentManager
+    from processing.chunking import chunk_documents
+    from processing.transcript_cleaner import clean_documents
+
+    with tempfile.TemporaryDirectory(prefix="learnmate_upload_") as temporary_directory:
+        temporary_path = os.path.join(temporary_directory, "upload.pdf")
+        with open(temporary_path, "wb") as temporary_file:
+            temporary_file.write(pdf_bytes)
+        documents = DocumentManager().load_pdfs([temporary_path])
+
+    for document in documents:
+        document["metadata"]["filename"] = uploaded_file.name
+
+    document_id = context.documents.new_document_id()
+    chunks = _scope_chunks(
+        chunk_documents(clean_documents(documents)),
+        document_id,
+    )
+    embedded_chunks = _load_embedding_model().embed_documents(chunks)
+    saved_document = context.documents.save_document(
+        document_id,
+        embedded_chunks,
+        filename=uploaded_file.name,
+        source_type="pdf",
+        original_pdf=pdf_bytes,
+        content_sha256=digest,
+        max_total_bytes=100 * 1024 * 1024,
+    )
+    existing_documents.append(saved_document)
+    return True
+
+
+def _ingest_youtube(context, url, existing_documents):
+    from ingestion.document_manager import DocumentManager
+    from processing.chunking import chunk_documents
+    from processing.transcript_cleaner import clean_documents
+
+    parsed_url = urlparse(url)
+    hostname = (parsed_url.hostname or "").lower()
+    if parsed_url.scheme not in ("http", "https") or hostname not in (
+        "youtube.com",
+        "www.youtube.com",
+        "youtu.be",
+    ):
+        raise ValueError("Only youtube.com and youtu.be URLs are allowed.")
+    if hostname == "youtu.be":
+        video_id = parsed_url.path.strip("/")
+    else:
+        video_id = parse_qs(parsed_url.query).get("v", [""])[0]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+        raise ValueError("The YouTube URL does not contain a valid video ID.")
+
+    manager = DocumentManager()
+    documents = manager.load_youtube([url])
+    if not documents:
+        raise ValueError(f"No transcript chunks were loaded for {url}.")
+
+    source_url = documents[0]["metadata"].get("video_url", url)
+    if any(doc.get("source_url") == source_url for doc in existing_documents):
+        return False
+
+    title = documents[0]["metadata"].get("title") or source_url
+    document_id = context.documents.new_document_id()
+    chunks = _scope_chunks(
+        chunk_documents(clean_documents(documents)),
+        document_id,
+    )
+    embedded_chunks = _load_embedding_model().embed_documents(chunks)
+    saved_document = context.documents.save_document(
+        document_id,
+        embedded_chunks,
+        filename=title,
+        source_type="youtube",
+        source_url=source_url,
+        title=title,
+        max_total_bytes=100 * 1024 * 1024,
+    )
+    existing_documents.append(saved_document)
+    return True
+
+
+def _refresh_visitor_documents(context):
+    documents = context.documents.list_documents()
+    document_ids = [document["document_id"] for document in documents]
+    st.session_state.visitor_documents = documents
+    st.session_state.pipeline_ready = any(
+        document.get("status") == "ready" for document in documents
+    )
+    st.session_state.doc_summary = {
+        "pdf_count": sum(doc.get("source_type") == "pdf" for doc in documents),
+        "youtube_count": sum(doc.get("source_type") == "youtube" for doc in documents),
+        "total_chunks": sum(doc.get("chunk_count", 0) for doc in documents),
+        "embedded_count": sum(doc.get("chunk_count", 0) for doc in documents),
+    }
+
+    for key in ("qa_selected_document_ids", "quiz_selected_document_ids"):
+        selected = st.session_state.get(key)
+        if selected is None:
+            st.session_state[key] = list(document_ids)
+        else:
+            st.session_state[key] = [
+                document_id for document_id in selected if document_id in document_ids
+            ]
+    return documents
+
+
+def _render_document_selector(label, state_key, widget_prefix):
+    documents = [
+        document
+        for document in st.session_state.visitor_documents
+        if document.get("status") == "ready"
+    ]
+    _section(label)
+    if not documents:
+        _notice("No ready documents are available.")
+        st.session_state[state_key] = []
+        return []
+
+    selected_ids = []
+    current_selection = set(st.session_state.get(state_key) or [])
+    for document in documents:
+        document_id = document["document_id"]
+        title = document.get("title") or document.get("filename") or "Document"
+        source_label = "PDF" if document.get("source_type") == "pdf" else "YouTube"
+        checkbox_label = f"{source_label}: {title}"
+        widget_key = f"{widget_prefix}_{document_id}"
+        if widget_key not in st.session_state:
+            st.session_state[widget_key] = document_id in current_selection
+        if st.checkbox(
+            checkbox_label,
+            key=widget_key,
+        ):
+            selected_ids.append(document_id)
+    st.session_state[state_key] = selected_ids
+    if not selected_ids:
+        _notice("Select at least one document.")
+    return selected_ids
 
 # Enforce dark on launch until the user explicitly toggles theme.
 if not st.session_state.theme_user_set:
@@ -794,8 +1008,7 @@ def source_icon(link: str) -> str:
 @st.cache_resource
 def load_qa_modules():
     from rag.qa_pipeline import qa_pipeline
-    from rag.citation_handler import format_citations
-    return qa_pipeline, format_citations
+    return qa_pipeline
 
 
 # ── Quiz helpers (inline — no separate file needed) ───────────────────────────
@@ -849,15 +1062,16 @@ with st.sidebar:
         )
 
         st.markdown("<br>", unsafe_allow_html=True)
-        if st.button("↺  Reset pipeline"):
-            for k in ("pipeline_ready", "embedded_docs", "retrieval_index", "doc_summary", "chat_history", "processing", "available_sources", "source_titles", "selected_sources", "page_quiz_sources"):
-                st.session_state[k] = False if isinstance(st.session_state[k], bool) else (
-                    [] if isinstance(st.session_state[k], list) else
-                    ({} if isinstance(st.session_state[k], dict) else None)
-                )
-            # Also reset quiz state when pipeline is reset
-            for k in ("quiz_text", "quiz_parsed", "quiz_user_answers", "quiz_result"):
-                st.session_state[k] = "" if k == "quiz_text" else ([] if k == "quiz_parsed" else ({} if k == "quiz_user_answers" else None))
+        if st.button("↺  Reset active quiz"):
+            for key, value in {
+                "quiz_text": "",
+                "quiz_parsed": [],
+                "quiz_user_answers": {},
+                "quiz_result": None,
+                "quiz_id": None,
+                "quiz_record": None,
+            }.items():
+                st.session_state[key] = value
             st.session_state.quiz_phase = "config"
             st.rerun()
     else:
@@ -913,6 +1127,42 @@ tab_ingest, tab_qa, tab_quiz = st.tabs([
 # TAB 1 — INGEST
 # ═══════════════════════════════════════════════════════════════════════════════
 with tab_ingest:
+    _section("Your Stored Documents")
+    if not st.session_state.visitor_documents:
+        _notice("No documents saved in this browser session yet.")
+    else:
+        for document in st.session_state.visitor_documents:
+            title = html.escape(
+                document.get("title") or document.get("filename") or "Document"
+            )
+            source_type = document.get("source_type", "unknown")
+            source_label = "PDF" if source_type == "pdf" else "YouTube"
+            meta_col, delete_col = st.columns([8, 1], vertical_alignment="center")
+            with meta_col:
+                st.markdown(
+                    f'<div class="info-card">📄 <strong>{title}</strong>'
+                    f'<span style="float:right;color:var(--muted);font-family:var(--mono);font-size:.72rem">'
+                    f'{source_label} · {document.get("chunk_count", 0)} chunks · '
+                    f'{html.escape(document.get("status", "unknown"))}</span></div>',
+                    unsafe_allow_html=True,
+                )
+            with delete_col:
+                if st.button("Delete", key=f"delete_doc_{document['document_id']}"):
+                    try:
+                        visitor_context.documents.delete_document(
+                            document["document_id"]
+                        )
+                        visitor_context.storage.touch_visitor(
+                            visitor_context.identity.scope
+                        )
+                        st.session_state.visitor_last_touch = time.time()
+                        st.session_state.retrieval_cache.clear()
+                        _refresh_visitor_documents(visitor_context)
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Could not delete the document: {e}")
+
+    _divider()
     col_pdf, col_yt = st.columns(2, gap="large")
 
     # ── PDF column ────────────────────────────────────────────────────────────
@@ -943,7 +1193,7 @@ with tab_ingest:
                 card_col, del_col = st.columns([12, 1], vertical_alignment="center")
                 with card_col:
                     st.markdown(
-                        f'<div class="info-card">📄 <strong>{f.name}</strong>'
+                        f'<div class="info-card">📄 <strong>{html.escape(f.name)}</strong>'
                         f'<span style="float:right;color:var(--muted);font-family:var(--mono);font-size:.72rem">'
                         f'{f.size/1024:.1f} KB</span></div>',
                         unsafe_allow_html=True,
@@ -994,120 +1244,56 @@ with tab_ingest:
         )
 
     if run_btn:
-        yt_urls   = [u.strip() for u in st.session_state.yt_inputs if u.strip()]
-        pdf_paths = []
-
-        if active_uploaded_pdfs:
-            import tempfile
-            tmp_dir = tempfile.mkdtemp()
-            for _, f in active_uploaded_pdfs:
-                tmp_path = os.path.join(tmp_dir, f.name)
-                with open(tmp_path, "wb") as out:
-                    out.write(f.read())
-                pdf_paths.append(tmp_path)
-
-        if not pdf_paths and not yt_urls:
+        yt_urls = [u.strip() for u in st.session_state.yt_inputs if u.strip()]
+        if not active_uploaded_pdfs and not yt_urls:
             st.error("Please add at least one PDF or YouTube URL before running.")
         else:
-            progress_bar = None
-            status = None
+            progress_bar = st.progress(0, text="Starting pipeline…")
             try:
-                from ingestion.document_manager import DocumentManager
-                from processing.transcript_cleaner import clean_documents
-                from processing.chunking import chunk_documents
-                from embeddings.embedding_model import EmbeddingModel
+                existing_documents = visitor_context.documents.list_documents()
+                total_sources = len(active_uploaded_pdfs) + len(yt_urls)
+                completed_sources = 0
+                stored_sources = 0
 
-                progress_bar = st.progress(0, text="Starting pipeline…")
+                with st.status("Storing visitor documents…", expanded=True) as status:
+                    for _, uploaded_file in active_uploaded_pdfs:
+                        stored = _ingest_pdf(
+                            visitor_context, uploaded_file, existing_documents
+                        )
+                        stored_sources += int(stored)
+                        completed_sources += 1
+                        progress_bar.progress(
+                            int(completed_sources * 100 / total_sources),
+                            text=f"Processed {completed_sources}/{total_sources} source(s)…",
+                        )
 
-                with st.status("Running pipeline…", expanded=True) as status:
+                    for url in yt_urls:
+                        stored = _ingest_youtube(
+                            visitor_context, url, existing_documents
+                        )
+                        stored_sources += int(stored)
+                        completed_sources += 1
+                        progress_bar.progress(
+                            int(completed_sources * 100 / total_sources),
+                            text=f"Processed {completed_sources}/{total_sources} source(s)…",
+                        )
 
-                    st.markdown('<div class="status-line">📥 Loading sources - may take a moment for YouTube videos...</div>', unsafe_allow_html=True)
-                    progress_bar.progress(5, text="📥  Loading sources…")
-                    manager   = DocumentManager()
-                    documents = manager.load_all_sources(
-                        pdf_paths=pdf_paths,
-                        youtube_urls=yt_urls,
-                    )
-                    progress_bar.progress(20, text="📥  Sources loaded!")
-                    st.markdown(
-                        f'<div class="status-line status-line-ok">✅ Loaded {len(documents)} document(s)</div>',
-                        unsafe_allow_html=True,
-                    )
-
-                    if not documents:
-                        status.update(label="❌ No documents loaded", state="error")
-                        progress_bar.empty()
-                        st.stop()
-
-                    raw_summary = manager.summarize(documents)
-
-                    st.markdown('<div class="status-line">🧹 Cleaning and normalising text...</div>', unsafe_allow_html=True)
-                    progress_bar.progress(30, text="🧹  Cleaning text…")
-                    clean_docs = clean_documents(documents)
-                    progress_bar.progress(45, text="🧹  Text cleaned!")
-                    st.markdown('<div class="status-line status-line-ok">✅ Text cleaned</div>', unsafe_allow_html=True)
-
-                    st.markdown('<div class="status-line">✂️ Chunking documents...</div>', unsafe_allow_html=True)
-                    progress_bar.progress(50, text="✂️  Chunking…")
-                    chunks = chunk_documents(clean_docs)
-                    progress_bar.progress(62, text=f"✂️  {len(chunks)} chunks created!")
-                    st.markdown(
-                        f'<div class="status-line status-line-ok">✅ Created {len(chunks)} chunks</div>',
-                        unsafe_allow_html=True,
-                    )
-
-                    st.markdown('<div class="status-line">🧠 Generating embeddings - this is the slow step...</div>', unsafe_allow_html=True)
-                    progress_bar.progress(65, text="🧠  Embedding…")
-                    embedding_model = EmbeddingModel()
-                    embedded_docs   = embedding_model.embed_documents(chunks)
-                    from vectorstore.bm25 import get_bm25_index
-                    from vectorstore.retrieval_service import SessionRetrievalIndex
-                    from vectorstore.vectordb import rebuild_index
-                    get_bm25_index().sync_documents(embedded_docs)
-                    faiss_index = rebuild_index(embedded_docs)
-                    retrieval_index = SessionRetrievalIndex(
-                        st.session_state.retrieval_user_id
-                    )
-                    retrieval_index.sync_documents(
-                        embedded_docs, faiss_index=faiss_index
-                    )
-                    progress_bar.progress(95, text="🧠  Embeddings ready!")
-                    st.markdown(
-                        f'<div class="status-line status-line-ok">✅ Embedded {len(embedded_docs)} documents</div>',
-                        unsafe_allow_html=True,
-                    )
-
-                    progress_bar.progress(100, text="✅  Pipeline complete!")
                     status.update(
-                        label="✅ Pipeline complete — go to Ask Questions or Quiz tab!",
+                        label=f"✅ Stored {stored_sources} new source(s)",
                         state="complete",
                         expanded=False,
                     )
 
-                st.session_state.embedded_docs  = embedded_docs
-                st.session_state.retrieval_index = retrieval_index
-                st.session_state.pipeline_ready = True
-                # Deduplicate sources (set removes duplicates, then convert to sorted list for consistency)
-                unique_sources = sorted(list(set(raw_summary.get("sources", []))))
-                st.session_state.available_sources = unique_sources
-                st.session_state.source_titles = raw_summary.get("source_titles", {})
-                st.session_state.selected_sources = unique_sources  # Default: all sources selected
-                st.session_state.page_quiz_sources = unique_sources
-                st.session_state.doc_summary    = {
-                    "pdf_count":      len(pdf_paths),
-                    "youtube_count":  len(yt_urls),
-                    "total_chunks":   len(chunks),
-                    "embedded_count": len(embedded_docs),
-                }
-
-                time.sleep(1.2)
+                _refresh_visitor_documents(visitor_context)
+                visitor_context.storage.touch_visitor(visitor_context.identity.scope)
+                st.session_state.visitor_last_touch = time.time()
+                st.success(
+                    f"Processed {completed_sources} source(s); "
+                    f"{stored_sources} new document(s) added."
+                )
                 st.rerun()
-
             except Exception as e:
-                if progress_bar is not None:
-                    progress_bar.empty()
-                if status is not None:
-                    status.update(label=f"❌ Error: {str(e)}", state="error")
+                progress_bar.empty()
                 st.error(f"❌ Pipeline error: {e}")
                 st.exception(e)
 
@@ -1124,15 +1310,19 @@ with tab_qa:
             unsafe_allow_html=True,
         )
     else:
+        selected_qa_ids = _render_document_selector(
+            "Q&A Sources", "qa_selected_document_ids", "qa_source"
+        )
+
         if st.session_state.chat_history:
             st.markdown('<div class="section-label">Conversation</div>', unsafe_allow_html=True)
             for entry in st.session_state.chat_history:
                 st.markdown(
-                    f'<div class="user-bubble"><span>{entry["question"]}</span></div>',
+                    f'<div class="user-bubble"><span>{html.escape(str(entry["question"]))}</span></div>',
                     unsafe_allow_html=True,
                 )
                 st.markdown(
-                    f'<div class="answer-box">{entry["answer"]}</div>',
+                    f'<div class="answer-box">{html.escape(str(entry["answer"])).replace(chr(10), "<br>")}</div>',
                     unsafe_allow_html=True,
                 )
                 if entry.get("sources"):
@@ -1154,7 +1344,7 @@ with tab_qa:
                                     f'<div class="source-item">'
                                     f'<span class="source-icon">📄</span>'
                                     f'<span style="font-family:var(--mono);font-size:.72rem;color:var(--text)">'
-                                    f'{pdf_label} — Page {page}</span>'
+                                    f'{html.escape(str(pdf_label))} — Page {html.escape(str(page))}</span>'
                                     f'</div>',
                                     unsafe_allow_html=True,
                                 )
@@ -1162,7 +1352,7 @@ with tab_qa:
                                 st.markdown(
                                     f'<div class="source-item">'
                                     f'<span class="source-icon">🔗</span>'
-                                    f'<span style="font-family:var(--mono);font-size:.72rem;color:var(--muted)">{display}</span>'
+                                    f'<span style="font-family:var(--mono);font-size:.72rem;color:var(--muted)">{html.escape(str(display))}</span>'
                                     f'</div>',
                                     unsafe_allow_html=True,
                                 )
@@ -1181,28 +1371,37 @@ with tab_qa:
             ask_btn = st.button("Ask →", use_container_width=True)
         with col_clear:
             if st.button("Clear history", use_container_width=True):
-                st.session_state.chat_history = []
-                st.rerun()
+                try:
+                    visitor_context.history.clear_qa_history()
+                    visitor_context.storage.touch_visitor(
+                        visitor_context.identity.scope
+                    )
+                    st.session_state.visitor_last_touch = time.time()
+                    st.session_state.chat_history = []
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Could not clear Q&A history: {e}")
 
-        if ask_btn and question.strip():
+        if ask_btn and question.strip() and selected_qa_ids:
             with st.spinner("🔍  Searching knowledge base & generating answer…"):
                 try:
-                    qa_pipeline, format_citations = load_qa_modules()
-                    from vectorstore.retrieval_service import document_ids_for_sources
+                    from storage.session_indexes import get_session_indexes
 
-                    selected_document_ids = document_ids_for_sources(
-                        st.session_state.embedded_docs
+                    selected_docs, faiss_index, bm25_index = get_session_indexes(
+                        visitor_context.documents,
+                        visitor_context.identity.scope,
+                        selected_qa_ids,
+                        st.session_state.visitor_documents,
+                        st.session_state.retrieval_cache,
                     )
+                    qa_pipeline = load_qa_modules()
 
                     answer, sources = qa_pipeline(
                         question.strip(),
-                        st.session_state.embedded_docs,
-                        selected_document_ids=selected_document_ids,
-                        user_id=st.session_state.retrieval_user_id,
-                        retrieval_index=st.session_state.retrieval_index,
-                        conversation_history=st.session_state.chat_history,
+                        selected_docs,
+                        index=faiss_index,
+                        bm25_index=bm25_index,
                     )
-                    citations = format_citations(sources)
 
                     links = []
                     for doc in sources:
@@ -1210,6 +1409,7 @@ with tab_qa:
                         src_type = meta.get("source", "unknown")
                         if src_type == "youtube":
                             links.append({
+                                "document_id": doc.get("document_id", ""),
                                 "type":      "YouTube",
                                 "title":     meta.get("title", "YouTube Video"),
                                 "timestamp": meta.get("timestamp", "N/A"),
@@ -1223,6 +1423,7 @@ with tab_qa:
                                      or "Document")
                             page = meta.get("page", "N/A")
                             links.append({
+                                "document_id": doc.get("document_id", ""),
                                 "type":    "PDF",
                                 "file":    fname,
                                 "page":    page,
@@ -1235,17 +1436,27 @@ with tab_qa:
                             })
                     links = links[:3]
 
-                    cant_answer = "i don't have enough information" in answer.lower()
-                    st.session_state.chat_history.append({
-                        "question": question.strip(),
-                        "answer":   answer.strip(),
-                        "sources":  [] if cant_answer else links,
-                    })
+                    no_answer = answer.strip().casefold() == (
+                        "I don't have enough information in the provided sources "
+                        "to answer this question."
+                    ).casefold()
+                    saved_turn = visitor_context.history.save_qa_turn(
+                        question.strip(),
+                        answer.strip(),
+                        [] if no_answer else links,
+                    )
+                    visitor_context.storage.touch_visitor(
+                        visitor_context.identity.scope
+                    )
+                    st.session_state.visitor_last_touch = time.time()
+                    st.session_state.chat_history.append(saved_turn)
                     st.rerun()
 
                 except Exception as e:
                     st.error(f"QA error: {e}")
 
+        elif ask_btn and question.strip() and not selected_qa_ids:
+            st.warning("Select at least one Q&A source.")
         elif ask_btn:
             st.warning("Please enter a question.")
 
@@ -1338,38 +1549,54 @@ with tab_quiz:
                         st.rerun()
 
             _divider()
-            _section("Source Filter  (optional)")
-            
-            available_sources = st.session_state.available_sources
-            source_titles = st.session_state.source_titles
-            
-            if available_sources:
-                _notice(f"Select sources ({len(available_sources)} available):")
-                
-                # Create columns for checkbox layout
-                cols = st.columns(2)
-                selected = []
-                
-                for idx, source in enumerate(available_sources):
-                    col_idx = idx % 2
-                    with cols[col_idx]:
-                        # Get display title from mapping, with icon
-                        if source.startswith("http"):
-                            # YouTube URL
-                            title = source_titles.get(source, "YouTube Video")
-                            display_name = f"📺 {title}"
-                        else:
-                            # PDF filename
-                            title = source_titles.get(source, source)
-                            display_name = f"📄 {title}"
-                        
-                        if st.checkbox(display_name, value=True, key=f"source_check_{idx}"):
-                            selected.append(source)
-                
-                st.session_state.selected_sources = selected
-            else:
-                _notice("No sources loaded yet. Go to Ingest tab to add PDFs or YouTube videos.")
-                st.session_state.selected_sources = []
+            selected_quiz_ids = _render_document_selector(
+                "Quiz Sources",
+                "quiz_selected_document_ids",
+                "quiz_source",
+            )
+
+            if st.session_state.quiz_history:
+                _divider()
+                _section("Quiz History")
+                for quiz_record in reversed(st.session_state.quiz_history):
+                    attempts = quiz_record.get("attempts", [])
+                    latest_result = attempts[-1].get("result") if attempts else None
+                    score_text = (
+                        f" · Latest score: {latest_result.get('score')}/{latest_result.get('total')}"
+                        if isinstance(latest_result, dict)
+                        else " · Not submitted"
+                    )
+                    st.caption(
+                        f"{quiz_record.get('topic', 'Quiz')} · "
+                        f"{len(attempts)} attempt(s){score_text}"
+                    )
+                    if st.button(
+                        "Resume / retake",
+                        key=f"resume_quiz_{quiz_record.get('quiz_id')}",
+                    ):
+                        st.session_state.quiz_id = quiz_record["quiz_id"]
+                        st.session_state.quiz_record = quiz_record
+                        st.session_state.quiz_topic = quiz_record.get("topic", "")
+                        st.session_state.quiz_difficulty = quiz_record.get(
+                            "difficulty", "medium"
+                        )
+                        st.session_state.quiz_num_q = quiz_record.get(
+                            "num_questions", len(quiz_record.get("quiz_parsed", []))
+                        )
+                        st.session_state.quiz_text = quiz_record.get("quiz_text", "")
+                        st.session_state.quiz_parsed = quiz_record.get("quiz_parsed", [])
+                        saved_answers = quiz_record.get("draft_answers", {})
+                        st.session_state.quiz_user_answers = (
+                            {}
+                            if attempts
+                            else {
+                                int(key): value
+                                for key, value in saved_answers.items()
+                            }
+                        )
+                        st.session_state.quiz_result = None
+                        st.session_state.quiz_phase = "answering"
+                        st.rerun()
 
             _divider()
 
@@ -1381,12 +1608,11 @@ with tab_quiz:
 
             if gen_btn:
                 topic_val   = quiz_topic.strip()
-                sources_val = st.session_state.selected_sources
 
                 if not topic_val:
                     st.error("Please enter a topic before generating.")
-                elif not sources_val:
-                    st.error("Select at least one source before generating.")
+                elif not selected_quiz_ids:
+                    st.error("Select at least one source for this quiz.")
                 else:
                     st.session_state.quiz_topic = topic_val
                     st.session_state.quiz_num_q = int(quiz_num_q)
@@ -1394,10 +1620,17 @@ with tab_quiz:
                     progress_bar = None
                     status = None
                     try:
+                        from storage.session_indexes import get_session_indexes
                         from quiz.quiz_generator import QuizGenerator
                         from quiz.scoring import QuizScorer
-                        from vectorstore.retrieval_service import document_ids_for_sources
 
+                        selected_docs, faiss_index, _ = get_session_indexes(
+                            visitor_context.documents,
+                            visitor_context.identity.scope,
+                            selected_quiz_ids,
+                            st.session_state.visitor_documents,
+                            st.session_state.retrieval_cache,
+                        )
                         progress_bar = st.progress(0, text="Starting quiz generation…")
 
                         with st.status("Generating quiz…", expanded=True) as status:
@@ -1414,13 +1647,11 @@ with tab_quiz:
 
                             quiz_text = generator.generate_quiz(
                                 query         = topic_val,
-                                embedded_docs = st.session_state.embedded_docs,
+                                embedded_docs = selected_docs,
                                 num_questions = int(quiz_num_q),
                                 difficulty    = st.session_state.quiz_difficulty,
-                                sources       = sources_val,
-                                selected_document_ids = selected_document_ids,
-                                user_id       = st.session_state.retrieval_user_id,
-                                retrieval_index = st.session_state.retrieval_index,
+                                sources       = selected_quiz_ids,
+                                index         = faiss_index,
                             )
 
                             progress_bar.progress(75, text="✂️  Parsing questions…")
@@ -1447,6 +1678,27 @@ with tab_quiz:
                                 st.session_state.quiz_user_answers = {}
                                 st.session_state.quiz_result       = None
                                 st.session_state.quiz_detail_qid   = None
+                                quiz_record = visitor_context.history.save_quiz({
+                                    "topic": topic_val,
+                                    "difficulty": st.session_state.quiz_difficulty,
+                                    "num_questions": int(quiz_num_q),
+                                    "quiz_text": quiz_text,
+                                    "quiz_parsed": parsed,
+                                    "selected_document_ids": selected_quiz_ids,
+                                    "attempts": [],
+                                    "draft_answers": {},
+                                })
+                                st.session_state.quiz_id = quiz_record["quiz_id"]
+                                st.session_state.quiz_record = quiz_record
+                                st.session_state.quiz_history = [
+                                    item for item in st.session_state.quiz_history
+                                    if item.get("quiz_id") != quiz_record["quiz_id"]
+                                ]
+                                st.session_state.quiz_history.append(quiz_record)
+                                visitor_context.storage.touch_visitor(
+                                    visitor_context.identity.scope
+                                )
+                                st.session_state.visitor_last_touch = time.time()
                                 st.session_state.quiz_phase        = "answering"
                                 st.rerun()
 
@@ -1482,7 +1734,8 @@ with tab_quiz:
                     st.session_state.quiz_phase = "config"
                     st.rerun()
 
-            user_answers = st.session_state.quiz_user_answers
+            previous_answers = dict(st.session_state.quiz_user_answers)
+            user_answers = dict(previous_answers)
 
             for q in parsed:
                 qid   = q["id"]
@@ -1589,6 +1842,24 @@ with tab_quiz:
 
                 st.session_state.quiz_user_answers = user_answers
 
+            if (
+                user_answers != previous_answers
+                and st.session_state.quiz_record is not None
+            ):
+                quiz_record = dict(st.session_state.quiz_record)
+                quiz_record["draft_answers"] = dict(user_answers)
+                try:
+                    quiz_record = visitor_context.history.save_quiz(quiz_record)
+                except SupabaseStorageError as error:
+                    st.error(f"Could not save quiz progress: {error}")
+                else:
+                    st.session_state.quiz_record = quiz_record
+                    st.session_state.quiz_history = [
+                        item for item in st.session_state.quiz_history
+                        if item.get("quiz_id") != quiz_record["quiz_id"]
+                    ]
+                    st.session_state.quiz_history.append(quiz_record)
+
             _divider()
 
             answered_count = len(user_answers)
@@ -1617,9 +1888,29 @@ with tab_quiz:
                     st.session_state.quiz_text,
                     st.session_state.quiz_user_answers,
                 )
-                st.session_state.quiz_result = result
-                st.session_state.quiz_phase  = "results"
-                st.rerun()
+                quiz_record = dict(st.session_state.quiz_record)
+                attempts = list(quiz_record.get("attempts", []))
+                attempts.append({
+                    "answers": dict(st.session_state.quiz_user_answers),
+                    "result": result,
+                    "submitted_at": time.time(),
+                })
+                quiz_record["attempts"] = attempts
+                quiz_record["draft_answers"] = dict(st.session_state.quiz_user_answers)
+                try:
+                    quiz_record = visitor_context.history.save_quiz(quiz_record)
+                except SupabaseStorageError as error:
+                    st.error(f"Could not save quiz results: {error}")
+                else:
+                    st.session_state.quiz_record = quiz_record
+                    st.session_state.quiz_history = [
+                        item for item in st.session_state.quiz_history
+                        if item.get("quiz_id") != quiz_record["quiz_id"]
+                    ]
+                    st.session_state.quiz_history.append(quiz_record)
+                    st.session_state.quiz_result = result
+                    st.session_state.quiz_phase = "results"
+                    st.rerun()
 
         # ══════════════════════════════════════════════════════════════════════
         # PHASE 3 — RESULTS

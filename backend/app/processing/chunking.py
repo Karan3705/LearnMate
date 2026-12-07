@@ -1,77 +1,42 @@
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+def _split_text(text, chunk_size=1400, chunk_overlap=200):
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be greater than 0")
 
+    if chunk_overlap < 0:
+        raise ValueError("chunk_overlap cannot be negative")
 
-def chunk_documents(documents, chunk_size=1400):
+    if chunk_overlap >= chunk_size:
+        raise ValueError("chunk_overlap must be smaller than chunk_size")
 
-    splitter = RecursiveCharacterTextSplitter(
-        chunk_size=chunk_size,
-        chunk_overlap=200
-    )
+    if len(text) <= chunk_size:
+        return [text]
 
     chunks = []
+    start = 0
 
-    for doc in documents:
+    while start < len(text):
+        end = min(start + chunk_size, len(text))
+        chunks.append(text[start:end])
 
-        text = doc["text"]
-        metadata = doc["metadata"]
+        if end >= len(text):
+            break
 
-        # If text is small, keep it as one chunk
-        if len(text) <= chunk_size:
-            chunks.append({
-                "text": text,
-                "metadata": metadata
-            })
-            continue
-
-        # Otherwise split the text
-        splits = splitter.split_text(text)
-
-        for split in splits:
-            chunks.append({
-                "text": split,
-                "metadata": metadata
-            })
+        start = end - chunk_overlap
 
     return chunks
 
 
-# ---------------- EXAMPLE ---------------- #
+def chunk_documents(documents, chunk_size=1400):
+    chunks = []
 
-documents = [
-    {
-        "text": "Neural networks are inspired by biological neurons. "
-                "Each neuron receives inputs, processes them, and produces an output. "
-                "These neurons are organized into layers including input, hidden, "
-                "and output layers. Training a neural network involves adjusting "
-                "weights using algorithms such as backpropagation.",
-        "metadata": {
-            "source": "youtube",
-            "timestamp": "02:10",
-            "url": "https://youtube.com/watch?v=example"
-        }
-    },
-    {
-        "text": "Machine learning is a field of artificial intelligence that focuses "
-                "on enabling computers to learn from data without explicit programming. "
-                "There are several types of machine learning including supervised learning, "
-                "unsupervised learning, and reinforcement learning. These methods are used "
-                "in many real world applications such as recommendation systems, fraud "
-                "detection, natural language processing, and computer vision. "
-                * 20,   # repeating to simulate a long PDF page
-        "metadata": {
-            "source": "pdf",
-            "page": 5,
-            "file": "ml_book.pdf"
-        }
-    }
-]
+    for doc in documents:
+        text = doc["text"]
+        metadata = doc["metadata"]
 
+        for split in _split_text(text, chunk_size=chunk_size, chunk_overlap=200):
+            chunks.append({
+                "text": split,
+                "metadata": metadata,
+            })
 
-chunked_docs = chunk_documents(documents)
-
-print("Total chunks created:", len(chunked_docs))
-print()
-
-for chunk in chunked_docs[:3]:
-    print(chunk)
-    print()
+    return chunks

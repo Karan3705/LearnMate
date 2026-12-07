@@ -18,6 +18,8 @@ venv/
 # -------------------------
 .env
 .env.*
+**/secrets.toml
+**/.streamlit/secrets.toml
 
 # -------------------------
 # FAISS / Vector DB

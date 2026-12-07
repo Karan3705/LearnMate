@@ -632,12 +632,9 @@ class QAPipelineTests(unittest.TestCase):
         )
 
         with patch.object(qa_module, "client", fake_client):
-            with patch("vectorstore.retrieval.extract_keywords", side_effect=lambda query: query):
-                with patch(
-                    "vectorstore.retrieval._get_embedding_model",
-                    return_value=SimpleNamespace(
-                        encode=Mock(return_value=[[1.0, 0.0]])
-                    ),
+            with patch.object(qa_module, "create_faiss_index", return_value=object()):
+                with patch.object(
+                    qa_module, "retrieve_documents", return_value=[youtube]
                 ):
                     with patch.dict(
                         os.environ,
@@ -651,9 +648,7 @@ class QAPipelineTests(unittest.TestCase):
                         answer, sources = qa_module.qa_pipeline(
                             "reciprocal rank fusion",
                             documents,
-                            selected_document_ids=document_ids_for_sources(documents),
-                            user_id="qa-session",
-                            retrieval_index=retrieval_index,
+                            bm25_index=bm25_index,
                         )
 
         citation_types = {citation["type"] for citation in format_citations(sources)}

@@ -1,5 +1,6 @@
 import sys
 import os
+import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -33,6 +34,49 @@ client = genai.Client(api_key=API_KEY) if API_KEY else None
 
 MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
+_GREETINGS = {
+    "hi",
+    "hello",
+    "hey",
+    "hi there",
+    "hello there",
+    "hey there",
+    "good morning",
+    "good afternoon",
+    "good evening",
+}
+_THANKS = {
+    "thanks",
+    "thank you",
+    "thanks a lot",
+    "thank you so much",
+    "many thanks",
+    "much appreciated",
+    "i appreciate it",
+    "thanks for your help",
+    "thank you for your help",
+}
+_SMALL_TALK = {
+    "how are you",
+    "how's it going",
+    "what's up",
+    "ok",
+    "okay",
+}
+
+
+def _conversational_reply(query: str) -> Optional[str]:
+    normalized = re.sub(r"[^\w\s']", "", query.casefold())
+    normalized = " ".join(normalized.split())
+    if normalized in _GREETINGS:
+        greeting = normalized.capitalize()
+        return f"{greeting}! What would you like to learn about your uploaded documents?"
+    if normalized in _THANKS:
+        return "You're welcome! What else would you like to explore in your documents?"
+    if normalized in _SMALL_TALK:
+        return "I'm here and ready to help you explore your uploaded documents."
+    return None
+
 
 # -------------------------
 # QA PIPELINE
@@ -49,6 +93,10 @@ def qa_pipeline(
     retrieval_index: Optional[SessionRetrievalIndex] = None,
     conversation_history: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[str, List[Dict[str, Any]]]:
+    conversational_reply = _conversational_reply(query)
+    if conversational_reply is not None:
+        return conversational_reply, []
+
     if not embedded_docs:
         return "I don't have enough information in the provided sources to answer this question.", []
 

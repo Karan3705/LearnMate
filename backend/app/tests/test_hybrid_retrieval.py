@@ -649,7 +649,105 @@ class QuizRetrievalTests(unittest.TestCase):
 
 
 class QAPipelineTests(unittest.TestCase):
-    def test_hybrid_pipeline_returns_answer_and_source_metadata_without_api(self):
+    def _assert_conversational_message_skips_rag(self, message, expected_reply):
+        document = make_document(
+            "The source contains document-specific information.",
+            "topic.pdf",
+        )
+        fake_client = SimpleNamespace(
+            models=SimpleNamespace(generate_content=Mock())
+        )
+
+        with patch.object(qa_module, "client", fake_client):
+            with patch.object(qa_module, "QueryRewriter") as rewrite:
+                with patch.object(qa_module, "create_faiss_index") as create_index:
+                    with patch.object(
+                        qa_module, "retrieve_documents"
+                    ) as dense_retrieve:
+                        with patch.object(
+                            qa_module, "retrieve_relevant_chunks"
+                        ) as scoped_retrieve:
+                            with patch.object(qa_module, "BM25Index") as bm25_index:
+                                answer, sources = qa_module.qa_pipeline(
+                                    message,
+                                    [document],
+                                )
+
+        self.assertEqual(answer, expected_reply)
+        self.assertEqual(sources, [])
+        rewrite.assert_not_called()
+        create_index.assert_not_called()
+        dense_retrieve.assert_not_called()
+        scoped_retrieve.assert_not_called()
+        bm25_index.assert_not_called()
+        fake_client.models.generate_content.assert_not_called()
+
+    def test_greeting_gets_a_conversational_reply_without_rag(self):
+        self._assert_conversational_message_skips_rag(
+            "Good morning!",
+            "Good morning! What would you like to learn about your uploaded documents?",
+        )
+
+    def test_thanks_gets_a_conversational_reply_without_rag(self):
+        self._assert_conversational_message_skips_rag(
+            "Thanks!",
+            "You're welcome! What else would you like to explore in your documents?",
+        )
+
+    def test_greeting_prefix_with_document_question_uses_rag(self):
+        query = "Hi, explain photosynthesis"
+        document = with_document_ids(
+            make_document(
+                "Photosynthesis converts light energy into chemical energy.",
+                "biology.pdf",
+                page=3,
+            )
+        )
+        rewrite_plan = QueryRewritePlan(
+            original_query=query,
+            subqueries=["photosynthesis light energy conversion"],
+        )
+        bm25_index = SimpleNamespace(
+            sync_documents=Mock(),
+            retrieve=Mock(return_value=[document]),
+        )
+        fake_client = SimpleNamespace(
+            models=SimpleNamespace(
+                generate_content=Mock(
+                    return_value=SimpleNamespace(
+                        text="Photosynthesis converts light into chemical energy."
+                    )
+                )
+            )
+        )
+
+        with patch.object(qa_module, "client", fake_client):
+            with patch.object(qa_module, "QueryRewriter") as rewriter:
+                rewriter.return_value.rewrite.return_value = rewrite_plan
+                with patch.object(
+                    qa_module, "retrieve_documents", return_value=[document]
+                ) as dense_retrieve:
+                    answer, sources = qa_module.qa_pipeline(
+                        query,
+                        [document],
+                        index=object(),
+                        bm25_index=bm25_index,
+                    )
+
+        rewriter.return_value.rewrite.assert_called_once_with(
+            query,
+            conversation_history=None,
+        )
+        dense_retrieve.assert_called()
+        bm25_index.retrieve.assert_called()
+        fake_client.models.generate_content.assert_called_once()
+        self.assertEqual(
+            answer,
+            "Photosynthesis converts light into chemical energy.",
+        )
+        self.assertEqual(sources[0]["document_id"], document["document_id"])
+
+    def test_document_question_keeps_hybrid_retrieval_and_citations(self):
         pdf = make_document(
             "BM25 finds reciprocal rank fusion.",
             "topic.pdf",
@@ -683,24 +781,32 @@ class QAPipelineTests(unittest.TestCase):
             with patch.object(qa_module, "create_faiss_index", return_value=object()):
                 with patch.object(
                     qa_module, "retrieve_documents", return_value=[youtube]
-                ):
-                    with patch.dict(
-                        os.environ,
-                        {
-                            "DENSE_TOP_K": "10",
-                            "BM25_TOP_K": "10",
-                            "FINAL_TOP_K": "5",
-                            "RRF_K": "60",
-                        },
-                    ):
-                        answer, sources = qa_module.qa_pipeline(
-                            "reciprocal rank fusion",
-                            documents,
-                            bm25_index=bm25_index,
-                        )
+                ) as dense_retrieve:
+                    with patch.object(
+                        bm25_index,
+                        "retrieve",
+                        wraps=bm25_index.retrieve,
+                    ) as bm25_retrieve:
+                        with patch.dict(
+                            os.environ,
+                            {
+                                "DENSE_TOP_K": "10",
+                                "BM25_TOP_K": "10",
+                                "FINAL_TOP_K": "5",
+                                "RRF_K": "60",
+                            },
+                        ):
+                            answer, sources = qa_module.qa_pipeline(
+                                "reciprocal rank fusion",
+                                documents,
+                                bm25_index=bm25_index,
+                            )
 
         citation_types = {citation["type"] for citation in format_citations(sources)}
         self.assertEqual(answer, "RRF combines ranked lists.")
+        dense_retrieve.assert_called()
+        bm25_retrieve.assert_called()
+        fake_client.models.generate_content.assert_called_once()
         self.assertEqual(citation_types, {"PDF", "YouTube"})
         self.assertEqual(
             next(doc for doc in sources if doc["metadata"]["source"] == "pdf")[
@@ -708,6 +814,34 @@ class QAPipelineTests(unittest.TestCase):
             ]["page"],
             4,
         )
+
+    def test_missing_retrieval_evidence_returns_fallback_without_answer_model(self):
+        document = make_document("A short note about garden plants.", "garden.pdf")
+        document["embedding"] = [1.0, 0.0]
+        bm25_index = BM25Index(index_path=None)
+        fake_client = SimpleNamespace(
+            models=SimpleNamespace(generate_content=Mock())
+        )
+
+        with patch.object(qa_module, "client", fake_client):
+            with patch.object(
+                qa_module, "create_faiss_index", return_value=object()
+            ):
+                with patch.object(
+                    qa_module, "retrieve_documents", return_value=[]
+                ):
+                    answer, sources = qa_module.qa_pipeline(
+                        "Explain astronomy.",
+                        [document],
+                        bm25_index=bm25_index,
+                    )
+
+        self.assertEqual(
+            answer,
+            "I don't have enough information in the provided sources to answer this question.",
+        )
+        self.assertEqual(sources, [])
+        fake_client.models.generate_content.assert_not_called()
 
     def test_original_question_and_history_reach_answer_generation(self):
         document = with_document_ids(
